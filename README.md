@@ -9,6 +9,12 @@ manifest. Within each manifest, the source is parsed and lowered **once** into
 memory, shared across every target built from it, and compiled in parallel
 without writing intermediate files to disk.
 
+`iconc` focuses on building Google-style icon fonts (such as Material Symbols
+and Material Icons), where icons are accessed via Private Use Area (PUA)
+codepoints and ASCII ligatures (`rlig`). It is not intended for general-purpose
+text fonts or arbitrary icon font formats; for general font compilation, use
+[`fontc`](https://github.com/googlefonts/fontc) directly.
+
 ## Key Features
 
 - **Single-load multi-target builds:** Build multiple variable fonts (full-axis
@@ -478,9 +484,10 @@ callers control logging through their own subscriber.
   `glyphs-reader`). Input outlines are decomposed (components flattened, depth
   cap 16), open paths are dropped, and non-master layers (e.g. bracket layers)
   are skipped during preflight.
-- **Icon-font focus:** Kerning, mark anchors, `GDEF` categories, `COLR`/`CPAL`,
-  and custom `.fea` code from the Glyphs source are not compiled; OpenType
-  features are driven by `ligatures` (`rlig`) and `rules` (`rclt`).
+- **Google-style icon-font focus:** Designed for PUA-encoded icon fonts with
+  generated `rlig` ASCII ligatures and `rclt` variation rules. Kerning, mark
+  anchors, `GDEF` categories, `COLR`/`CPAL`, and custom `.fea` code from the
+  Glyphs source are not compiled.
 - **Non-hinting defaults:** Source `fontinfo.plist` (or `.glyphs`) properties—including
   `licenses` and `designers` (and other standard `name` properties from the
   default locale), `panose`/`openTypeOS2Panose`,
