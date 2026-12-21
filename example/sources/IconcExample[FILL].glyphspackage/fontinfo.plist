@@ -1,0 +1,124 @@
+{
+.formatVersion = 3;
+axes = (
+{
+name = Fill;
+tag = FILL;
+}
+);
+customParameters = (
+{
+name = "Use Typo Metrics";
+value = 1;
+},
+{
+name = "meta Table";
+value = (
+{
+data = "und-Zsym";
+tag = dlng;
+},
+{
+data = "und-Zsym";
+tag = slng;
+}
+);
+}
+);
+familyName = "Iconc Example";
+fontMaster = (
+{
+axesValues = (
+0
+);
+id = M_REG;
+metricValues = (
+{
+pos = 960;
+},
+{
+pos = 960;
+},
+{
+pos = 0;
+},
+{
+pos = 0;
+},
+{
+pos = 960;
+}
+);
+name = Regular;
+},
+{
+axesValues = (
+100
+);
+id = M_FILL;
+metricValues = (
+{
+pos = 960;
+},
+{
+pos = 960;
+},
+{
+pos = 0;
+},
+{
+pos = 0;
+},
+{
+pos = 960;
+}
+);
+name = Filled;
+}
+);
+instances = (
+{
+axesValues = (
+0
+);
+name = Regular;
+},
+{
+axesValues = (
+100
+);
+name = Filled;
+}
+);
+metrics = (
+{
+type = ascender;
+},
+{
+type = "cap height";
+},
+{
+type = descender;
+},
+{
+type = "italic angle";
+},
+{
+type = "x-height";
+}
+);
+properties = (
+{
+key = manufacturers;
+values = (
+{
+language = dflt;
+value = iconc;
+}
+);
+}
+);
+unitsPerEm = 960;
+versionMajor = 1;
+versionMinor = 0;
+}

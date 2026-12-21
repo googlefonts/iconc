@@ -1,0 +1,56 @@
+{
+  "source": "sources/IconcExample[FILL].glyphspackage",
+  "codepoints": "iconc_example.nam",
+  "elided_fallback_name": "Regular",
+  "axes": [
+    {
+      "tag": "FILL",
+      "name": "Fill",
+      "min": 0,
+      "default": 0,
+      "max": 1,
+      "map": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          100
+        ]
+      ],
+      "stat": [
+        {
+          "name": "Normal",
+          "value": 0,
+          "elidable": true
+        },
+        {
+          "name": "Filled",
+          "value": 1
+        }
+      ]
+    }
+  ],
+  "rules": {
+    "auto": [
+      {
+        "if": {
+          "FILL": [
+            99,
+            null
+          ]
+        },
+        "substitutions": {
+          "fill": null
+        }
+      }
+    ]
+  },
+  "ligatures": {},
+  "targets": {
+    "iconc-example": {
+      "output": "IconcExample[FILL].ttf"
+    }
+  }
+}

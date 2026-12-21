@@ -1,0 +1,14 @@
+{
+glyphname = h;
+layers = (
+{
+layerId = "M_REG";
+width = 500;
+},
+{
+layerId = "M_FILL";
+width = 500;
+}
+);
+unicode = 104;
+}
