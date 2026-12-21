@@ -4,8 +4,10 @@ use crate::compiler::BuiltFont;
 use crate::error::{Error, Result};
 use crate::pipeline::CloneTargetSpec;
 use font_types::{NameId, Tag};
+use read_fonts::tables::name::{Encoding, MacRomanMapping};
 use read_fonts::{FontRef, TableProvider};
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::path::Path;
 use write_fonts::FontBuilder;
 use write_fonts::from_obj::ToOwnedTable;
@@ -182,11 +184,6 @@ fn rewrite_name_record(
         return rec.clone();
     }
     let raw = rec.string.as_str();
-    let (first_old, first_new, second_old, second_new) = if is_postscript_name_id(rec.name_id) {
-        (old_ps, new_ps, old_family, new_family)
-    } else {
-        (old_family, new_family, old_ps, new_ps)
-    };
     let replace_one = |old: &str, new: &str| -> Option<String> {
         if old.is_empty() || old == new || !raw.contains(old) {
             return None;
@@ -195,23 +192,22 @@ fn rewrite_name_record(
     };
     let updated = if rec.name_id == NameId::UNIQUE_ID {
         rewrite_unique_id(raw, old_family, new_family, old_ps, new_ps)
+    } else if is_postscript_name_id(rec.name_id) {
+        [old_ps, old_family]
+            .into_iter()
+            .filter(|&old| !old.is_empty() && old != new_ps)
+            .filter_map(|old| raw.find(old).map(|pos| (pos, old)))
+            .min_by_key(|&(pos, old)| (pos, Reverse(old.len())))
+            .map(|(pos, old)| format!("{}{new_ps}{}", &raw[..pos], &raw[pos + old.len()..]))
+            .or_else(|| prefix_empty_postscript_family(raw, old_ps, new_ps))
     } else {
-        replace_one(first_old, first_new)
-            .or_else(|| replace_one(second_old, second_new))
+        replace_one(old_family, new_family)
+            .or_else(|| replace_one(old_ps, new_ps))
             .or_else(|| {
                 (is_pure_family_name_id(rec.name_id)
                     && raw != new_family
                     && !raw.contains(old_family))
                 .then(|| new_family.to_owned())
-            })
-            .or_else(|| {
-                (old_ps.is_empty()
-                    && matches!(
-                        rec.name_id,
-                        NameId::POSTSCRIPT_NAME | NameId::VARIATIONS_POSTSCRIPT_NAME_PREFIX
-                    )
-                    && (raw.is_empty() || raw.starts_with('-')))
-                .then(|| format!("{new_ps}{raw}"))
             })
     };
     match updated {
@@ -226,8 +222,10 @@ fn rewrite_name_record(
     }
 }
 
-/// Rewrites `UNIQUE_ID` (typically `"version;vendor;Family-Style"`), preferring the trailing
-/// `;`-delimited segment so a vendor ID matching `old_ps` is not replaced ahead of `old_family`.
+/// Rewrites `UNIQUE_ID` (typically `"version;vendor;Family-Style"`).
+///
+/// When `;` is present, restricts replacement to the trailing `;`-delimited segment so a vendor
+/// ID or version prefix matching the old family name is never overwritten.
 fn rewrite_unique_id(
     raw: &str,
     old_family: &str,
@@ -241,7 +239,9 @@ fn rewrite_unique_id(
             if !old.is_empty()
                 && old != new
                 && let Some(pos) = segment.rfind(old)
-                && best.is_none_or(|(best_pos, _, _)| pos > best_pos)
+                && best.is_none_or(|(best_pos, best_old, _)| {
+                    (pos + old.len(), old.len()) > (best_pos + best_old.len(), best_old.len())
+                })
             {
                 best = Some((pos, old, new));
             }
@@ -254,17 +254,24 @@ fn rewrite_unique_id(
             &segment[pos + old.len()..]
         ))
     };
-    if let Some((prefix, tail)) = raw.rsplit_once(';')
-        && let Some(new_tail) = rreplace_best(tail)
-    {
-        return Some(format!("{prefix};{new_tail}"));
+    let rewrite_segment = |segment: &str| -> Option<String> {
+        rreplace_best(segment).or_else(|| prefix_empty_postscript_family(segment, old_ps, new_ps))
+    };
+    if let Some((prefix, tail)) = raw.rsplit_once(';') {
+        rewrite_segment(tail).map(|new_tail| format!("{prefix};{new_tail}"))
+    } else {
+        rewrite_segment(raw)
     }
-    rreplace_best(raw)
+}
+
+fn prefix_empty_postscript_family(raw: &str, old_ps: &str, new_ps: &str) -> Option<String> {
+    (old_ps.is_empty() && (raw.is_empty() || raw.starts_with('-')))
+        .then(|| format!("{new_ps}{raw}"))
 }
 
 /// Matches `fontir`'s `normalize_for_postscript(..., false)`: keeps printable ASCII `0x21..=0x7E`
 /// excluding whitespace and PostScript delimiters `[](){}<>/%`.
-fn normalize_for_postscript(s: &str) -> Cow<'_, str> {
+pub(crate) fn normalize_for_postscript(s: &str) -> Cow<'_, str> {
     let is_valid = |c: char| c.is_ascii_graphic() && !"[](){}<>/%".contains(c);
     if s.chars().all(is_valid) {
         Cow::Borrowed(s)
@@ -283,7 +290,7 @@ fn is_pure_family_name_id(id: NameId) -> bool {
 fn is_postscript_name_id(id: NameId) -> bool {
     matches!(
         id,
-        NameId::POSTSCRIPT_NAME | NameId::UNIQUE_ID | NameId::VARIATIONS_POSTSCRIPT_NAME_PREFIX
+        NameId::POSTSCRIPT_NAME | NameId::VARIATIONS_POSTSCRIPT_NAME_PREFIX
     )
 }
 
@@ -300,6 +307,70 @@ pub(crate) fn is_family_derived_name_id(id: NameId) -> bool {
     )
 }
 
+/// Validates every `NameRecord`'s encoding and `u16` encoded byte length before serialization.
+///
+/// `write-fonts` checks `Name` record ordering and uniqueness in `Validate for Name` without
+/// invoking `NameRecord::validate` or checking encoded string lengths, so unencodable characters,
+/// unsupported `(platform_id, encoding_id)` pairs, or strings exceeding `u16::MAX` encoded bytes
+/// would otherwise panic (or silently wrap `NameRecord.length` modulo 65,536 in release builds for
+/// UTF-16BE) inside `NameStringWriter`.
+fn validate_name_record_encodings(name_table: &Name, font_label: &Path) -> Result<()> {
+    let max_bytes = usize::from(u16::MAX);
+    for record in &name_table.name_record {
+        let encoded_len = match Encoding::new(record.platform_id, record.encoding_id) {
+            Encoding::Utf16Be => record
+                .string
+                .as_str()
+                .encode_utf16()
+                .count()
+                .saturating_mul(2),
+            Encoding::MacRoman => {
+                if let Some(ch) = record
+                    .string
+                    .as_str()
+                    .chars()
+                    .find(|&c| MacRomanMapping.encode(c).is_none())
+                {
+                    return Err(Error::font_table(
+                        font_label,
+                        format!(
+                            "Cannot encode name record {} (platform={}, encoding={}, \
+                             language={}) as MacRoman: unsupported character {ch:?} ({})",
+                            record.name_id,
+                            record.platform_id,
+                            record.encoding_id,
+                            record.language_id,
+                            ch.escape_unicode(),
+                        ),
+                    ));
+                }
+                record.string.as_str().chars().count()
+            }
+            Encoding::Unknown => {
+                return Err(Error::font_table(
+                    font_label,
+                    format!(
+                        "Unsupported name record encoding for {} (platform={}, encoding={}, \
+                         language={})",
+                        record.name_id, record.platform_id, record.encoding_id, record.language_id,
+                    ),
+                ));
+            }
+        };
+        if encoded_len > max_bytes {
+            return Err(Error::font_table(
+                font_label,
+                format!(
+                    "Name record {} (platform={}, encoding={}, language={}) encoded length \
+                     {encoded_len} bytes exceeds maximum {max_bytes} bytes",
+                    record.name_id, record.platform_id, record.encoding_id, record.language_id,
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn rebuild_font(
     font: &FontRef<'_>,
     font_label: &Path,
@@ -308,6 +379,7 @@ fn rebuild_font(
 ) -> Result<Vec<u8>> {
     let mut builder = FontBuilder::new();
     if let Some(name_table) = name_override {
+        validate_name_record_encodings(name_table, font_label)?;
         builder.add_table(name_table).map_err(|e| {
             Error::font_table(font_label, format!("Failed to serialize name table: {e}"))
         })?;
@@ -566,7 +638,8 @@ mod tests {
             "New (Icons)"
         );
 
-        // UNIQUE_ID prefers trailing segment over vendor ID matching old_ps.
+        // UNIQUE_ID restricts replacement to the trailing `;` segment (never clobbering vendor ID
+        // or version prefix when the trailing segment does not match).
         assert_eq!(
             rewrite_unique_id(
                 "1.000;ACMECorp;ACME Corp Regular",
@@ -578,6 +651,114 @@ mod tests {
             .as_deref(),
             Some("1.000;ACMECorp;New Corp Regular")
         );
+        assert_eq!(
+            rewrite_unique_id("1.000;ACME;Custom-Regular", "ACME", "New", "ACME", "New"),
+            None
+        );
+        assert_eq!(
+            rewrite_unique_id("1.000;TEST;Custom-Regular", "1.000", "New", "1.000", "New"),
+            None
+        );
+        assert_eq!(
+            rewrite_unique_id(
+                "1.000;Icons ();Icons-Regular",
+                "Icons ()",
+                "Icons",
+                "Icons",
+                "Icons",
+            ),
+            None
+        );
+
+        // UNIQUE_ID picks the rightmost end offset, breaking same end-offset ties in favor of the
+        // longer match (`old_family` over a shorter `old_ps`).
+        assert_eq!(
+            rewrite_unique_id(
+                "1.000;TEST;Icons () Regular",
+                "Icons ()",
+                "New",
+                "Icons",
+                "New",
+            )
+            .as_deref(),
+            Some("1.000;TEST;New Regular")
+        );
+        assert_eq!(
+            rewrite_unique_id(
+                "1.000;TEST;Icons 日本語 Regular",
+                "Icons 日本語",
+                "Alt Icons",
+                "Icons",
+                "AltIcons",
+            )
+            .as_deref(),
+            Some("1.000;TEST;Alt Icons Regular")
+        );
+
+        // UNIQUE_ID handles empty `old_ps` consistently with IDs 6 and 25.
+        assert_eq!(
+            rewrite_unique_id("1.000;TEST;-Regular", "日本語", "New Icons", "", "NewIcons")
+                .as_deref(),
+            Some("1.000;TEST;NewIcons-Regular")
+        );
+        assert_eq!(
+            rewrite_unique_id("1.000;TEST;", "日本語", "New Icons", "", "NewIcons").as_deref(),
+            Some("1.000;TEST;NewIcons")
+        );
+        assert_eq!(
+            rewrite_unique_id("-Regular", "日本語", "New Icons", "", "NewIcons").as_deref(),
+            Some("NewIcons-Regular")
+        );
+        assert_eq!(
+            rewrite_unique_id(
+                "1.000;日本語;Custom-Regular",
+                "日本語",
+                "New Icons",
+                "",
+                "NewIcons",
+            ),
+            None
+        );
+
+        // PostScript IDs 6 and 25 always substitute sanitized `new_ps`, never raw `new_family`.
+        for (id, input, expected) in [
+            (
+                NameId::POSTSCRIPT_NAME,
+                "My Icons-Regular",
+                "NewIcons-Regular",
+            ),
+            (
+                NameId::VARIATIONS_POSTSCRIPT_NAME_PREFIX,
+                "My Icons",
+                "NewIcons",
+            ),
+        ] {
+            let rec = NameRecord::new(3, 1, 0x409, id, input.to_owned().into());
+            let rewritten =
+                rewrite_name_record(&rec, "My Icons", "New (Icons)", "MyIcons", "NewIcons");
+            assert_eq!(rewritten.string.as_str(), expected);
+        }
+        for (id, input) in [
+            (NameId::POSTSCRIPT_NAME, "MyIcons-Regular"),
+            (NameId::VARIATIONS_POSTSCRIPT_NAME_PREFIX, "MyIcons"),
+        ] {
+            let rec = NameRecord::new(3, 1, 0x409, id, input.to_owned().into());
+            let rewritten = rewrite_name_record(&rec, "MyIcons", "My Icons", "MyIcons", "MyIcons");
+            assert_eq!(rewritten.string.as_str(), input);
+        }
+
+        // Standard multi-word family rewrite preserves vendor prefix and updates PS/unique IDs.
+        assert_eq!(
+            rewrite_unique_id(
+                "1.051;VEND;IconSet2-Regular",
+                "Icon Set 2",
+                "Alt Icons",
+                "IconSet2",
+                "AltIcons",
+            )
+            .as_deref(),
+            Some("1.051;VEND;AltIcons-Regular")
+        );
 
         // Rejects clone family_name with no valid PostScript characters.
         let bad_ps = vec![CloneTargetSpec {
@@ -588,5 +769,308 @@ mod tests {
         assert!(
             finalize_font_and_clones(&raw, "b", Path::new("B.ttf"), false, false, &bad_ps).is_err()
         );
+    }
+
+    #[test]
+    fn test_finalize_font_and_clones_validates_name_record_encodings() {
+        let mut records = vec![
+            NameRecord::new(1, 0, 0, NameId::FAMILY_NAME, "My Icons".to_owned().into()),
+            NameRecord::new(
+                3,
+                1,
+                0x409,
+                NameId::FAMILY_NAME,
+                "My Icons".to_owned().into(),
+            ),
+        ];
+        records.sort();
+        let mut builder = FontBuilder::new();
+        builder.add_table(&Name::new(records)).expect("add name");
+        builder.add_raw(Tag::new(b"head"), [0u8; 54].as_slice());
+        let mac_roman_ttf = builder.build();
+
+        // Valid MacRoman characters (including accented letters such as `é`) succeed.
+        let valid_clone = vec![CloneTargetSpec {
+            label: "alt-icons".into(),
+            output_path: PathBuf::from("out/AltIcons.ttf"),
+            family_name: "Alt Icons é".into(),
+        }];
+        let built = finalize_font_and_clones(
+            &mac_roman_ttf,
+            "my-icons",
+            Path::new("out/MyIcons.ttf"),
+            false,
+            false,
+            &valid_clone,
+        )
+        .expect("valid MacRoman clone should succeed");
+        assert_eq!(built.len(), 1);
+        let cloned_font = FontRef::new(&built[0].bytes).expect("parse cloned ttf");
+        let cloned_name = cloned_font.name().expect("name table");
+        let family_strings: Vec<String> = cloned_name
+            .name_record()
+            .iter()
+            .filter(|r| r.name_id() == NameId::FAMILY_NAME)
+            .map(|r| r.string(cloned_name.string_data()).unwrap().to_string())
+            .collect();
+        assert_eq!(family_strings, vec!["Alt Icons é", "Alt Icons é"]);
+
+        // Non-MacRoman characters return `Err(Error::FontTable { .. })` instead of panicking.
+        for bad_family in ["Alt Icons Ł", "Alt Icons 日本語"] {
+            let clones = vec![CloneTargetSpec {
+                label: "bad-clone".into(),
+                output_path: PathBuf::from("out/Bad.ttf"),
+                family_name: bad_family.into(),
+            }];
+            let err = finalize_font_and_clones(
+                &mac_roman_ttf,
+                "my-icons",
+                Path::new("out/MyIcons.ttf"),
+                false,
+                false,
+                &clones,
+            )
+            .expect_err("non-MacRoman clone should fail");
+            assert!(
+                matches!(err, Error::FontTable { .. }),
+                "expected Error::FontTable for {bad_family:?}, got: {err}"
+            );
+            assert!(
+                err.to_string().contains("MacRoman"),
+                "expected MacRoman error for {bad_family:?}, got: {err}"
+            );
+        }
+
+        // Unsupported `(platform_id, encoding_id)` pairs (`Encoding::Unknown`) are rejected rather
+        // than panicking after a fallback rewrite.
+        let mut unknown_records = vec![
+            NameRecord::new(1, 1, 0, NameId::FAMILY_NAME, String::new().into()),
+            NameRecord::new(
+                3,
+                1,
+                0x409,
+                NameId::FAMILY_NAME,
+                "My Icons".to_owned().into(),
+            ),
+        ];
+        unknown_records.sort();
+        let mut unknown_builder = FontBuilder::new();
+        unknown_builder
+            .add_table(&Name::new(unknown_records))
+            .expect("add name");
+        unknown_builder.add_raw(Tag::new(b"head"), [0u8; 54].as_slice());
+        let unknown_ttf = unknown_builder.build();
+        let ascii_clone = vec![CloneTargetSpec {
+            label: "alt-icons".into(),
+            output_path: PathBuf::from("out/AltIcons.ttf"),
+            family_name: "Alt Icons".into(),
+        }];
+        let err = finalize_font_and_clones(
+            &unknown_ttf,
+            "my-icons",
+            Path::new("out/MyIcons.ttf"),
+            false,
+            false,
+            &ascii_clone,
+        )
+        .expect_err("unknown name encoding should fail");
+        assert!(
+            matches!(err, Error::FontTable { .. }),
+            "expected Error::FontTable, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("Unsupported name record encoding"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_rewrite_prefix_and_suffix_match_tiebreaks() {
+        // UNIQUE_ID picks the rightmost end offset, breaking same end-offset ties in favor of the
+        // longer match (`old_family` over a shorter `old_ps` prefix or suffix).
+        assert_eq!(
+            rewrite_unique_id(
+                "1.000;TEST;() Icons Regular",
+                "() Icons",
+                "New",
+                "Icons",
+                "New",
+            )
+            .as_deref(),
+            Some("1.000;TEST;New Regular")
+        );
+        assert_eq!(
+            rewrite_unique_id(
+                "1.000;TEST;Icons () Regular",
+                "Icons ()",
+                "New",
+                "Icons",
+                "New",
+            )
+            .as_deref(),
+            Some("1.000;TEST;New Regular")
+        );
+        // Later disjoint matches still win over an earlier longer match.
+        assert_eq!(
+            rewrite_unique_id(
+                "1.000;TEST;Icons () Icons",
+                "Icons ()",
+                "New",
+                "Icons",
+                "New",
+            )
+            .as_deref(),
+            Some("1.000;TEST;Icons () New")
+        );
+
+        // PostScript IDs 6 and 25 pick the earliest match, breaking same-offset ties in favor of
+        // the longer match, so both suffix- and prefix-stripped family names rewrite cleanly.
+        for id in [
+            NameId::POSTSCRIPT_NAME,
+            NameId::VARIATIONS_POSTSCRIPT_NAME_PREFIX,
+        ] {
+            for (input, old_family) in [
+                ("Icons ()-Regular", "Icons ()"),
+                ("() Icons-Regular", "() Icons"),
+            ] {
+                let rec = NameRecord::new(3, 1, 0x409, id, input.to_owned().into());
+                let rewritten =
+                    rewrite_name_record(&rec, old_family, "New Icons", "Icons", "NewIcons");
+                assert_eq!(
+                    rewritten.string.as_str(),
+                    "NewIcons-Regular",
+                    "id={id}, input={input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_validate_name_record_encoded_byte_lengths() {
+        let single_record_ttf = |platform: u16, encoding: u16, language: u16| {
+            let name = Name::new(vec![NameRecord::new(
+                platform,
+                encoding,
+                language,
+                NameId::FAMILY_NAME,
+                "My Icons".to_owned().into(),
+            )]);
+            let mut builder = FontBuilder::new();
+            builder.add_table(&name).expect("add name");
+            builder.add_raw(Tag::new(b"head"), [0u8; 54].as_slice());
+            builder.build()
+        };
+        let label = Path::new("out/Clone.ttf");
+        let family_id = NameId::FAMILY_NAME.to_string();
+
+        // 32,767 ASCII chars = 65,534 UTF-16BE bytes (fits in u16).
+        let ok_utf16 = "a".repeat(32_767);
+        let utf16_ttf = single_record_ttf(3, 1, 0x409);
+        assert!(
+            validate_name_record_encodings(
+                &Name::new(vec![NameRecord::new(
+                    3,
+                    1,
+                    0x409,
+                    NameId::FAMILY_NAME,
+                    ok_utf16.clone().into(),
+                )]),
+                label,
+            )
+            .is_ok()
+        );
+        let built = finalize_font_and_clones(
+            &utf16_ttf,
+            "my-icons",
+            Path::new("out/MyIcons.ttf"),
+            false,
+            false,
+            &[CloneTargetSpec {
+                label: "max-utf16".into(),
+                output_path: label.to_path_buf(),
+                family_name: ok_utf16.clone(),
+            }],
+        )
+        .expect("32,767 ASCII UTF-16BE clone should succeed");
+        assert_eq!(
+            read_name_string(&built[0].bytes, NameId::FAMILY_NAME),
+            ok_utf16
+        );
+
+        // 32,768 ASCII chars = 65,536 UTF-16BE bytes (exceeds u16::MAX).
+        let err = finalize_font_and_clones(
+            &utf16_ttf,
+            "my-icons",
+            Path::new("out/MyIcons.ttf"),
+            false,
+            false,
+            &[CloneTargetSpec {
+                label: "too-long-utf16".into(),
+                output_path: label.to_path_buf(),
+                family_name: "a".repeat(32_768),
+            }],
+        )
+        .expect_err("32,768 ASCII UTF-16BE clone should fail");
+        assert!(matches!(err, Error::FontTable { .. }), "got: {err}");
+        let msg = err.to_string();
+        assert!(msg.contains(&family_id), "got: {msg}");
+        assert!(msg.contains("platform=3"), "got: {msg}");
+        assert!(msg.contains("encoding=1"), "got: {msg}");
+        assert!(msg.contains("language=1033"), "got: {msg}");
+        assert!(msg.contains("65536"), "got: {msg}");
+
+        // 16,384 non-BMP chars (32,768 UTF-16 code units) + 1 ASCII char = 65,538 bytes.
+        let non_bmp = format!("{}a", "\u{1F600}".repeat(16_384));
+        let err = finalize_font_and_clones(
+            &utf16_ttf,
+            "my-icons",
+            Path::new("out/MyIcons.ttf"),
+            false,
+            false,
+            &[CloneTargetSpec {
+                label: "too-long-non-bmp".into(),
+                output_path: label.to_path_buf(),
+                family_name: non_bmp,
+            }],
+        )
+        .expect_err("16,384 non-BMP + 1 ASCII UTF-16BE clone should fail");
+        assert!(matches!(err, Error::FontTable { .. }), "got: {err}");
+        assert!(err.to_string().contains("65538"), "got: {err}");
+
+        // 65,535 ASCII chars fit in MacRoman; 65,536 ASCII chars exceed u16::MAX.
+        assert!(
+            validate_name_record_encodings(
+                &Name::new(vec![NameRecord::new(
+                    1,
+                    0,
+                    0,
+                    NameId::FAMILY_NAME,
+                    "a".repeat(65_535).into(),
+                )]),
+                label,
+            )
+            .is_ok()
+        );
+        let mac_ttf = single_record_ttf(1, 0, 0);
+        let err = finalize_font_and_clones(
+            &mac_ttf,
+            "my-icons",
+            Path::new("out/MyIcons.ttf"),
+            false,
+            false,
+            &[CloneTargetSpec {
+                label: "too-long-mac".into(),
+                output_path: label.to_path_buf(),
+                family_name: "a".repeat(65_536),
+            }],
+        )
+        .expect_err("65,536 ASCII MacRoman clone should fail");
+        assert!(matches!(err, Error::FontTable { .. }), "got: {err}");
+        let msg = err.to_string();
+        assert!(msg.contains(&family_id), "got: {msg}");
+        assert!(msg.contains("platform=1"), "got: {msg}");
+        assert!(msg.contains("encoding=0"), "got: {msg}");
+        assert!(msg.contains("language=0"), "got: {msg}");
+        assert!(msg.contains("65536"), "got: {msg}");
     }
 }

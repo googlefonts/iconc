@@ -1,7 +1,9 @@
 //! Generic OpenType icon feature generators: `rlig` ligatures and `rclt` feature variations.
 
 use crate::error::Result;
-use crate::nam::{is_alias_excluded, normalize_glyph_name, resolve_alias_chain};
+use crate::nam::{
+    is_alias_excluded, normalize_codepoint_key, normalize_glyph_name, resolve_alias_chain,
+};
 use crate::space::{ManualRuleConfig, SpaceRule, parse_conditions};
 use fontdrasil::types::GlyphName;
 use indexmap::IndexMap;
@@ -94,20 +96,22 @@ pub(crate) fn generate_ligatures_fea<S: AsRef<str>>(
 
     let glyph_entries = glyph_names.iter().filter_map(|g| {
         let name = g.as_ref();
-        is_ligature_eligible(name, use_digit_prefix)
+        (is_ligature_eligible(name, use_digit_prefix) && is_valid_fea_glyph_name(name))
             .then(|| (expand_ligature_tokens(name, true, use_digit_prefix), name))
     });
     let mut normalized_aliases: HashMap<Cow<'_, str>, Cow<'_, str>> = HashMap::new();
     for (a, t) in &cfg.aliases {
-        if !is_alias_excluded(a, excluded_names, exclude_regex) {
+        if !is_alias_excluded(a, excluded_names, exclude_regex)
+            && let Some(norm_a) = normalize_codepoint_key(a)
+        {
             normalized_aliases
-                .entry(normalize_glyph_name(a))
+                .entry(norm_a)
                 .or_insert_with(|| normalize_glyph_name(t));
         }
     }
     let max_hops = normalized_aliases.len();
     let alias_entries = cfg.aliases.keys().filter_map(|alias| {
-        let norm_alias = normalize_glyph_name(alias);
+        let norm_alias = normalize_codepoint_key(alias)?;
         if codepoint_only.contains(norm_alias.as_ref())
             || is_alias_excluded(alias, excluded_names, exclude_regex)
             || !is_ligature_eligible(alias, use_digit_prefix)
@@ -120,12 +124,17 @@ pub(crate) fn generate_ligatures_fea<S: AsRef<str>>(
         let target = resolve_alias_chain(first_target, max_hops, |k| {
             normalized_aliases.get(k).map(Cow::as_ref)
         })?;
-        (target != norm_alias.as_ref() && glyph_set.contains(target)).then(|| {
-            (
-                expand_ligature_tokens(alias, true, use_digit_prefix),
-                target,
-            )
-        })
+        if target == norm_alias.as_ref() {
+            return None;
+        }
+        let resolved_target = glyph_set
+            .get(target)
+            .copied()
+            .filter(|name| is_valid_fea_glyph_name(name))?;
+        Some((
+            expand_ligature_tokens(alias, true, use_digit_prefix),
+            resolved_target,
+        ))
     });
 
     // `write_fonts::LigatureSubBuilder` sorts each `LigatureSet` by descending component count and
@@ -239,6 +248,25 @@ fn expand_ligature_tokens(
         }
     }
     out
+}
+
+/// Returns `true` if `name` can be emitted as `\<name>` in AFDKO `.fea` and parsed back as a
+/// single `GlyphName` token by `fea-rs`.
+///
+/// Matches `fea-rs`'s `validate_glyph_name` intersected with its lexer's `eat_ident` (which splits
+/// on `*` and `+` as special tokens, lexes `\<digits>` as `Kind::Cid`, and lexes leading `-` as
+/// `Kind::Hyphen` or `Kind::Number`).
+fn is_valid_fea_glyph_name(name: &str) -> bool {
+    if matches!(name, ".notdef" | ".null") {
+        return true;
+    }
+    let Some((&first, rest)) = name.as_bytes().split_first() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && rest.iter().all(|&b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'^' | b'|' | b'~')
+        })
 }
 
 fn is_ligature_eligible(name: &str, use_digit_prefix: bool) -> bool {
@@ -502,5 +530,190 @@ mod tests {
                 "expected eligible: {good}"
             );
         }
+    }
+
+    #[test]
+    fn test_is_valid_fea_glyph_name_matches_fea_rs() {
+        for good in [
+            "home",
+            "Home_1",
+            "_10k",
+            "_-ab",
+            "a-b",
+            "home.fill",
+            "a:b",
+            "a^b",
+            "a|b",
+            "a~b",
+            ".notdef",
+            ".null",
+        ] {
+            assert!(is_valid_fea_glyph_name(good), "expected valid: {good}");
+        }
+        for bad in [
+            "",
+            "1",
+            "12",
+            "10k",
+            "10k.fill",
+            "-ab",
+            "-1",
+            ".foo",
+            ".notdef.alt",
+            "a+b",
+            "a*b",
+            "a/b",
+            "a b",
+            "a;b",
+            "a#b",
+            "café",
+        ] {
+            assert!(!is_valid_fea_glyph_name(bad), "expected invalid: {bad}");
+        }
+    }
+
+    #[test]
+    fn test_unrepresentable_fea_glyph_names_are_skipped_in_rlig() {
+        let lig_cfg = LigatureConfig {
+            aliases: IndexMap::from([
+                ("ten_k".to_owned(), "10k".to_owned()),
+                ("ten_k_norm".to_owned(), "_10k".to_owned()),
+                ("ten_k_fill".to_owned(), "10k.fill".to_owned()),
+                ("dash_icon".to_owned(), "-ab".to_owned()),
+                ("plus_icon".to_owned(), "a+b".to_owned()),
+                ("star_icon".to_owned(), "a*b".to_owned()),
+                ("dot_icon".to_owned(), ".foo".to_owned()),
+                ("notdef_icon".to_owned(), ".notdef".to_owned()),
+                ("one_icon".to_owned(), "_1".to_owned()),
+                ("10k_to_home".to_owned(), "home".to_owned()),
+            ]),
+            codepoint_only_aliases: vec![],
+        };
+        let excluded = HashSet::new();
+        let fea = generate_ligatures_fea(
+            &[
+                ".notdef",
+                "digit_zero",
+                "10k",
+                "10k.fill",
+                "1",
+                "12",
+                "-ab",
+                "_-ab",
+                "a+b",
+                "a*b",
+                ".foo",
+                "home",
+            ],
+            &lig_cfg,
+            &excluded,
+            None,
+        );
+        for omitted in [
+            "\\10k",
+            "\\10k.fill",
+            "\\1;",
+            "\\12;",
+            "\\-ab",
+            "\\a+b",
+            "\\a*b",
+            "\\.foo",
+            "t e n underscore k",
+            "d a s h underscore i c o n",
+            "p l u s underscore i c o n",
+            "s t a r underscore i c o n",
+            "d o t underscore i c o n",
+        ] {
+            assert!(
+                !fea.contains(omitted),
+                "unexpected '{omitted}' in fea:\n{fea}"
+            );
+        }
+        assert!(fea.contains("sub hyphen a b by \\_-ab;"));
+        assert!(fea.contains("sub n o t d e f underscore i c o n by \\.notdef;"));
+        // Leading-digit alias *keys* remain eligible when targeting a valid FEA glyph name.
+        assert!(
+            fea.contains("sub digit_one digit_zero k underscore t o underscore h o m e by \\home;")
+        );
+
+        // When `_10k` is exported (alone or alongside `10k`), `_10k` emits `rlig` and wins.
+        let both = generate_ligatures_fea(
+            &["digit_zero", "10k", "_10k", "_10k.fill"],
+            &lig_cfg,
+            &excluded,
+            None,
+        );
+        assert!(both.contains("sub digit_one digit_zero k by \\_10k;"));
+        assert!(both.contains("sub t e n underscore k by \\_10k;"));
+        assert!(both.contains("sub t e n underscore k underscore f i l l by \\_10k.fill;"));
+        assert!(!both.contains("\\10k"));
+
+        // Normalized self-loop `10k -> _10k` and any lasso into it are ignored as cycles,
+        // matching `CodepointMap::merge_aliases`.
+        let self_loop_cfg = LigatureConfig {
+            aliases: IndexMap::from([
+                ("10k".to_owned(), "_10k".to_owned()),
+                ("ten_k".to_owned(), "10k".to_owned()),
+            ]),
+            codepoint_only_aliases: vec![],
+        };
+        let self_loop_fea = generate_ligatures_fea(
+            &["digit_zero", "10k", "_10k"],
+            &self_loop_cfg,
+            &excluded,
+            None,
+        );
+        assert!(self_loop_fea.contains("sub digit_one digit_zero k by \\_10k;"));
+        assert!(!self_loop_fea.contains("\\10k;"));
+        assert!(!self_loop_fea.contains("t e n underscore k"));
+    }
+
+    #[test]
+    fn test_generate_ligatures_skips_single_byte_ascii_digit_alias_keys() {
+        let excluded = HashSet::new();
+
+        // `"1": "home"` is ignored and does not enter the alias chain map.
+        let hijack_cfg = LigatureConfig {
+            aliases: IndexMap::from([
+                ("1".to_owned(), "home".to_owned()),
+                ("from_one".to_owned(), "_1".to_owned()),
+            ]),
+            codepoint_only_aliases: vec![],
+        };
+        let hijack_fea =
+            generate_ligatures_fea(&["digit_zero", "_1", "home"], &hijack_cfg, &excluded, None);
+        assert!(hijack_fea.contains("sub f r o m underscore o n e by \\_1;"));
+        assert_eq!(hijack_fea.matches("by \\home;").count(), 1);
+        assert!(hijack_fea.contains("sub h o m e by \\home;"));
+        assert!(!hijack_fea.contains("f r o m underscore o n e by \\home;"));
+
+        // `"1"` must not shadow `"_1"` in `{"1": "home", "_1": "star"}`.
+        let shadow_cfg = LigatureConfig {
+            aliases: IndexMap::from([
+                ("1".to_owned(), "home".to_owned()),
+                ("_1".to_owned(), "star".to_owned()),
+                ("alias_1".to_owned(), "_1".to_owned()),
+            ]),
+            codepoint_only_aliases: vec![],
+        };
+        let shadow_fea = generate_ligatures_fea(
+            &["digit_zero", "_1", "home", "star"],
+            &shadow_cfg,
+            &excluded,
+            None,
+        );
+        assert!(shadow_fea.contains("sub a l i a s underscore digit_one by \\star;"));
+        assert!(!shadow_fea.contains("a l i a s underscore digit_one by \\home;"));
+
+        // `"1": "_1"` must not create a self-loop cancelling `one_icon -> _1`.
+        let chain_cfg = LigatureConfig {
+            aliases: IndexMap::from([
+                ("one_icon".to_owned(), "_1".to_owned()),
+                ("1".to_owned(), "_1".to_owned()),
+            ]),
+            codepoint_only_aliases: vec![],
+        };
+        let chain_fea = generate_ligatures_fea(&["digit_zero", "_1"], &chain_cfg, &excluded, None);
+        assert!(chain_fea.contains("sub o n e underscore i c o n by \\_1;"));
     }
 }

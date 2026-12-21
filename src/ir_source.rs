@@ -3,7 +3,8 @@
 pub(crate) mod metadata;
 
 use crate::error::{Error as IconError, Result as IconResult};
-use crate::space::{FontSpace, to_ir_axes};
+use crate::space::{FontSpace, is_on_point_axes, to_ir_axes};
+use crate::synth::{locations_equal, origin_normalized_location};
 use fontdrasil::coords::NormalizedLocation;
 use fontdrasil::orchestration::{Access, AccessBuilder, Work};
 use fontdrasil::types::{Axes, GlyphName};
@@ -51,7 +52,6 @@ pub(super) struct ResolvedSource<'a> {
     pub(super) style_name: &'a str,
     pub(super) master: &'a FontMaster,
     pub(super) nloc: NormalizedLocation,
-    is_default: bool,
 }
 
 /// Inputs used to construct an [`InMemoryFontSource`].
@@ -110,6 +110,7 @@ impl InMemoryFontSource {
         let global_metrics = build_global_metrics(
             &resolved,
             master_order.len(),
+            default_idx,
             &static_metadata.axes,
             static_metadata.units_per_em,
         )
@@ -328,40 +329,65 @@ fn resolve_sources<'a>(
     template_master: &'a FontMaster,
 ) -> Result<(Vec<ResolvedSource<'a>>, usize), Error> {
     let default_dloc = default_design_location(axes);
-    let resolved: Vec<_> = space
-        .sources
+    let origin_nloc = origin_normalized_location(axes);
+    let num_authored = master_order.len();
+    let point_axes: Vec<_> = axes
         .iter()
-        .map(|src| {
-            let pool_idx = src.pool_idx;
-            if pool_idx >= total_masters {
-                return Err(Error::InvalidEntry(
-                    "master pool index",
-                    format!("{pool_idx} >= {total_masters}"),
-                ));
-            }
-            let (master, style_name) = master_order
-                .get(pool_idx)
-                .map(|&src_idx| {
-                    let master = &source.masters[src_idx];
-                    (master, master.name.as_str())
-                })
-                .unwrap_or((template_master, src.style_name.as_str()));
-            let dloc = src.location.subset_axes(axes);
-            let is_default = dloc == default_dloc;
-            let nloc = dloc.to_normalized(axes)?;
-            Ok(ResolvedSource {
-                pool_idx,
-                style_name,
-                master,
-                nloc,
-                is_default,
-            })
-        })
-        .collect::<Result<_, Error>>()?;
+        .filter(|axis| axis.is_point())
+        .map(|axis| (axis.tag, axis.default.to_design(&axis.converter).to_f64()))
+        .collect();
+    let mut resolved = Vec::with_capacity(space.sources.len());
+    let mut exact_default_idx = None;
+    let mut near_default_idx = None;
 
-    let default_idx = resolved
-        .iter()
-        .position(|src| src.is_default)
+    for src in &space.sources {
+        let pool_idx = src.pool_idx;
+        if pool_idx >= total_masters {
+            return Err(Error::InvalidEntry(
+                "master pool index",
+                format!("{pool_idx} >= {total_masters}"),
+            ));
+        }
+        // Drop masters off any point axis's fixed coordinate before `StaticMetadata::new`
+        // strips point axes and would otherwise emit `DeltaError::DuplicateLocation`.
+        if !is_on_point_axes(&src.location, &point_axes) {
+            continue;
+        }
+        let (master, style_name) = master_order
+            .get(pool_idx)
+            .map(|&src_idx| {
+                let master = &source.masters[src_idx];
+                (master, master.name.as_str())
+            })
+            .unwrap_or((template_master, src.style_name.as_str()));
+        let dloc = src.location.subset_axes(axes);
+        let is_near_default = locations_equal(&dloc, &default_dloc);
+        // Snap every master within `LOCATION_EPSILON` of default to exact origin so downstream
+        // `fontir`/`fontbe` recognize the default region and duplicate near-default masters
+        // collapse cleanly (failing with `DuplicateLocation` instead of emitting a near-zero
+        // region).
+        let nloc = if is_near_default {
+            origin_nloc.clone()
+        } else {
+            dloc.to_normalized(axes)?
+        };
+        if pool_idx < num_authored {
+            if exact_default_idx.is_none() && dloc == default_dloc {
+                exact_default_idx = Some(resolved.len());
+            } else if near_default_idx.is_none() && is_near_default {
+                near_default_idx = Some(resolved.len());
+            }
+        }
+        resolved.push(ResolvedSource {
+            pool_idx,
+            style_name,
+            master,
+            nloc,
+        });
+    }
+
+    let default_idx = exact_default_idx
+        .or(near_default_idx)
         .ok_or(Error::NoDefaultMaster)?;
     Ok((resolved, default_idx))
 }
@@ -371,7 +397,7 @@ mod tests {
     use super::metadata::{build_named_instances, build_stat_axes, has_effective_gasp};
     use super::*;
     use crate::space::{AxisConfig, InstanceLocation, populate_space_from_source};
-    use fontdrasil::coords::{DesignCoord, DesignLocation};
+    use fontdrasil::coords::{DesignCoord, DesignLocation, NormalizedCoord};
     use fontir::orchestration::{Context, Flags};
     use write_fonts::types::Tag;
 
@@ -628,5 +654,642 @@ versionMinor = 2;
             .find(|(m, _)| matches!(m, GlobalMetric::Os2TypoAscender))
             .expect("Os2TypoAscender present");
         assert_eq!(typo_asc.len(), 2, "synthesized master must not be recorded");
+    }
+
+    #[test]
+    fn test_requires_authored_default_master_and_guards_global_metrics() {
+        use crate::space::SourceLocation;
+
+        let font = sample_two_master_font();
+        let wght = Tag::new(b"wght");
+        let mut space = FontSpace {
+            axes: vec![AxisConfig {
+                tag: "wght".into(),
+                name: "Weight".into(),
+                min: 400.0,
+                default: 550.0,
+                max: 700.0,
+                map: Vec::new(),
+                stat: Vec::new(),
+            }],
+            ..FontSpace::default()
+        };
+        let master_order = populate_space_from_source(&mut space, &font).unwrap();
+        // Only a synthesized master sits at default wght=550; must fail with NoDefaultMaster.
+        space.sources.push(SourceLocation {
+            pool_idx: master_order.len(),
+            style_name: "Synth_0".into(),
+            location: [(wght, DesignCoord::new(550.0))].into_iter().collect(),
+        });
+        let pool = Arc::new(vec![vec![Some(ir::GlyphInstance::default()); 3]]);
+        let mk_specs = || {
+            vec![InMemoryGlyphSpec {
+                glyph_name: GlyphName::new(".notdef"),
+                orig_glyph_idx: 0,
+                export: true,
+                codepoints: HashSet::new(),
+            }]
+        };
+        let res = InMemoryFontSource::try_new(FontSourceBuildArgs {
+            source: &font,
+            diag_path: Path::new("out.ttf"),
+            family_name_override: None,
+            space: &space,
+            master_order: &master_order,
+            total_masters: 3,
+            glyph_pool: Arc::clone(&pool),
+            glyph_specs: mk_specs(),
+            fea_content: String::new(),
+        });
+        assert!(matches!(res, Err(IconError::Fontc(msg)) if msg.contains("No default master")));
+
+        // Zero surviving authored masters (only synthesized default) also returns NoDefaultMaster.
+        let synth_only = FontSpace {
+            axes: space.axes.clone(),
+            sources: vec![space.sources.last().unwrap().clone()],
+            ..FontSpace::default()
+        };
+        let res = InMemoryFontSource::try_new(FontSourceBuildArgs {
+            source: &font,
+            diag_path: Path::new("out.ttf"),
+            family_name_override: None,
+            space: &synth_only,
+            master_order: &master_order,
+            total_masters: 3,
+            glyph_pool: pool,
+            glyph_specs: mk_specs(),
+            fea_content: String::new(),
+        });
+        assert!(matches!(res, Err(IconError::Fontc(msg)) if msg.contains("No default master")));
+
+        // Direct `build_global_metrics` guard against empty or missing authored default.
+        let axes = to_ir_axes(&space.axes).unwrap();
+        assert!(matches!(
+            build_global_metrics(&[], 0, 0, &axes, 1000),
+            Err(Error::NoDefaultMaster)
+        ));
+        let non_default_only = [ResolvedSource {
+            pool_idx: 0,
+            style_name: "Bold",
+            master: &font.masters[1],
+            nloc: [(wght, NormalizedCoord::new(1.0))].into_iter().collect(),
+        }];
+        assert!(matches!(
+            build_global_metrics(&non_default_only, 2, 0, &axes, 1000),
+            Err(Error::NoDefaultMaster)
+        ));
+    }
+
+    #[test]
+    fn test_point_axis_filters_off_default_masters_and_handles_mapped_point_axis() {
+        use fontir::ir::GlobalMetric;
+
+        let font = Font::load_from_string(
+            r#"{
+.formatVersion = 3;
+axes = ({ name = Fill; tag = FILL; }, { name = Weight; tag = wght; });
+familyName = "Point Axis Icons";
+fontMaster = (
+  { axesValues = (0, 400); customParameters = ({ name = typoAscender; value = 900; }); id = "M0"; name = Regular; },
+  { axesValues = (0, 700); customParameters = ({ name = typoAscender; value = 950; }); id = "M1"; name = Bold; },
+  { axesValues = (100, 400); customParameters = ({ name = typoAscender; value = 800; }); id = "M2"; name = "Regular Filled"; },
+  { axesValues = (100, 700); customParameters = ({ name = typoAscender; value = 850; }); id = "M3"; name = "Bold Filled"; }
+);
+glyphs = ({
+  glyphname = ".notdef";
+  layers = (
+    { layerId = "M0"; width = 1000; },
+    { layerId = "M1"; width = 1000; },
+    { layerId = "M2"; width = 1000; },
+    { layerId = "M3"; width = 1000; }
+  );
+});
+unitsPerEm = 1000;
+versionMajor = 1;
+versionMinor = 0;
+}"#,
+        )
+        .unwrap();
+        let mut space = FontSpace {
+            axes: vec![
+                AxisConfig {
+                    tag: "FILL".into(),
+                    name: "Fill".into(),
+                    min: 0.0,
+                    default: 0.0,
+                    max: 0.0,
+                    map: Vec::new(),
+                    stat: Vec::new(),
+                },
+                AxisConfig {
+                    tag: "wght".into(),
+                    name: "Weight".into(),
+                    min: 400.0,
+                    default: 400.0,
+                    max: 700.0,
+                    map: Vec::new(),
+                    stat: Vec::new(),
+                },
+            ],
+            ..FontSpace::default()
+        };
+        let master_order = populate_space_from_source(&mut space, &font).unwrap();
+        let pool = Arc::new(vec![vec![Some(ir::GlyphInstance::default()); 4]]);
+        let specs = vec![InMemoryGlyphSpec {
+            glyph_name: GlyphName::new(".notdef"),
+            orig_glyph_idx: 0,
+            export: true,
+            codepoints: HashSet::new(),
+        }];
+        let src = InMemoryFontSource::try_new(FontSourceBuildArgs {
+            source: &font,
+            diag_path: Path::new("out.ttf"),
+            family_name_override: None,
+            space: &space,
+            master_order: &master_order,
+            total_masters: 4,
+            glyph_pool: pool,
+            glyph_specs: specs,
+            fea_content: String::new(),
+        })
+        .unwrap();
+        assert_eq!(src.master_norm_locs.len(), 2);
+        let (meta, _) = take_once(&src.static_metadata, "static metadata").unwrap();
+        assert_eq!(meta.axes.len(), 1);
+        let metrics = take_once(&src.global_metrics, "global metrics").unwrap();
+        let (_, typo_asc) = metrics
+            .iter()
+            .find(|(m, _)| matches!(m, GlobalMetric::Os2TypoAscender))
+            .unwrap();
+        assert_eq!(typo_asc.len(), 2);
+
+        // Mapped point axis matches against its mapped design coordinate (100).
+        space.axes[0].map = vec![[0.0, 100.0]];
+        let pool = Arc::new(vec![vec![Some(ir::GlyphInstance::default()); 4]]);
+        let specs = vec![InMemoryGlyphSpec {
+            glyph_name: GlyphName::new(".notdef"),
+            orig_glyph_idx: 0,
+            export: true,
+            codepoints: HashSet::new(),
+        }];
+        let mapped_src = InMemoryFontSource::try_new(FontSourceBuildArgs {
+            source: &font,
+            diag_path: Path::new("out.ttf"),
+            family_name_override: None,
+            space: &space,
+            master_order: &master_order,
+            total_masters: 4,
+            glyph_pool: pool,
+            glyph_specs: specs,
+            fea_content: String::new(),
+        })
+        .unwrap();
+        assert_eq!(mapped_src.master_norm_locs.len(), 2);
+    }
+
+    #[test]
+    fn test_default_master_matches_within_location_epsilon() {
+        let font = sample_two_master_font();
+        let wght = Tag::new(b"wght");
+        let mut space = FontSpace::default();
+        let master_order = populate_space_from_source(&mut space, &font).unwrap();
+        let reg_pos = space
+            .sources
+            .iter()
+            .position(|s| s.style_name == "Regular")
+            .unwrap();
+        let pool = Arc::new(vec![vec![Some(ir::GlyphInstance::default()); 2]]);
+        let mk_specs = || {
+            vec![InMemoryGlyphSpec {
+                glyph_name: GlyphName::new(".notdef"),
+                orig_glyph_idx: 0,
+                export: true,
+                codepoints: HashSet::new(),
+            }]
+        };
+
+        // Within 1e-9 matches default and snaps normalized location to exact 0.0.
+        space.sources[reg_pos]
+            .location
+            .insert(wght, DesignCoord::new(400.0 + 5e-10));
+        let src = InMemoryFontSource::try_new(FontSourceBuildArgs {
+            source: &font,
+            diag_path: Path::new("out.ttf"),
+            family_name_override: None,
+            space: &space,
+            master_order: &master_order,
+            total_masters: 2,
+            glyph_pool: Arc::clone(&pool),
+            glyph_specs: mk_specs(),
+            fea_content: String::new(),
+        })
+        .unwrap();
+        assert!(src.master_norm_locs.iter().any(|(_, loc)| loc.is_default()));
+
+        // Beyond 1e-9 is rejected with NoDefaultMaster.
+        space.sources[reg_pos]
+            .location
+            .insert(wght, DesignCoord::new(400.0 + 1e-6));
+        let res = InMemoryFontSource::try_new(FontSourceBuildArgs {
+            source: &font,
+            diag_path: Path::new("out.ttf"),
+            family_name_override: None,
+            space: &space,
+            master_order: &master_order,
+            total_masters: 2,
+            glyph_pool: pool,
+            glyph_specs: mk_specs(),
+            fea_content: String::new(),
+        });
+        assert!(matches!(res, Err(IconError::Fontc(msg)) if msg.contains("No default master")));
+    }
+
+    #[test]
+    fn test_snaps_all_near_default_masters_and_prefers_exact_default() {
+        use crate::space::SourceLocation;
+
+        let font = Font::load_from_string(
+            r#"{
+.formatVersion = 3;
+axes = ({ name = Weight; tag = wght; });
+familyName = "Dup Default";
+fontMaster = (
+  { axesValues = (400); id = "M0"; name = Alpha; },
+  { axesValues = (400); id = "M1"; name = Beta; },
+  { axesValues = (700); id = "M2"; name = Bold; }
+);
+glyphs = ({
+  glyphname = ".notdef";
+  layers = (
+    { layerId = "M0"; width = 1000; },
+    { layerId = "M1"; width = 1000; },
+    { layerId = "M2"; width = 1000; }
+  );
+});
+unitsPerEm = 1000;
+versionMajor = 1;
+versionMinor = 0;
+}"#,
+        )
+        .unwrap();
+        let wght = Tag::new(b"wght");
+        let wght_axis = || AxisConfig {
+            tag: "wght".into(),
+            name: "Weight".into(),
+            min: 100.0,
+            default: 400.0,
+            max: 700.0,
+            map: Vec::new(),
+            stat: Vec::new(),
+        };
+
+        for (label, alpha_w, beta_w, expected_default) in [
+            ("identical_near", 400.0 + 5e-10, 400.0 + 5e-10, "Alpha"),
+            ("distinct_near", 400.0 + 2e-10, 400.0 + 8e-10, "Alpha"),
+            ("near_then_exact", 400.0 + 2e-10, 400.0, "Beta"),
+            ("exact_then_near", 400.0, 400.0 + 5e-10, "Alpha"),
+        ] {
+            let mut space = FontSpace {
+                axes: vec![wght_axis()],
+                ..FontSpace::default()
+            };
+            let master_order = populate_space_from_source(&mut space, &font).unwrap();
+            assert_eq!(space.sources[0].style_name, "Alpha");
+            assert_eq!(space.sources[1].style_name, "Beta");
+            space.sources[0]
+                .location
+                .insert(wght, DesignCoord::new(alpha_w));
+            space.sources[1]
+                .location
+                .insert(wght, DesignCoord::new(beta_w));
+
+            let axes = to_ir_axes(&space.axes).unwrap();
+            let (resolved, default_idx) = resolve_sources(
+                &font,
+                &space,
+                &axes,
+                &master_order,
+                master_order.len(),
+                &font.masters[master_order[0]],
+            )
+            .unwrap();
+            assert_eq!(
+                resolved[default_idx].style_name, expected_default,
+                "{label}"
+            );
+            assert!(resolved[0].nloc.is_default(), "{label}: Alpha not snapped");
+            assert!(resolved[1].nloc.is_default(), "{label}: Beta not snapped");
+            assert_eq!(resolved[0].nloc, resolved[1].nloc, "{label}");
+            assert!(!resolved[2].nloc.is_default(), "{label}: Bold snapped");
+
+            let pool = Arc::new(vec![vec![Some(ir::GlyphInstance::default()); 3]]);
+            let specs = vec![InMemoryGlyphSpec {
+                glyph_name: GlyphName::new(".notdef"),
+                orig_glyph_idx: 0,
+                export: true,
+                codepoints: HashSet::new(),
+            }];
+            let src = InMemoryFontSource::try_new(FontSourceBuildArgs {
+                source: &font,
+                diag_path: Path::new("out.ttf"),
+                family_name_override: None,
+                space: &space,
+                master_order: &master_order,
+                total_masters: 3,
+                glyph_pool: pool,
+                glyph_specs: specs,
+                fea_content: String::new(),
+            })
+            .unwrap();
+            let works = src.create_glyph_ir_work().unwrap();
+            let work = &works[0];
+            let root = Context::new_root(Flags::default());
+            let ctx = root.copy_for_work(work.read_access(), work.write_access());
+            let err = work.exec(&ctx).expect_err(label);
+            assert!(
+                matches!(err, Error::BadGlyph(_)) && err.to_string().contains("duplicate location"),
+                "{label}: expected DuplicateLocation, got {err}"
+            );
+        }
+
+        // A synthesized near-default master also snaps to origin without qualifying as authored.
+        let mut synth_space = FontSpace {
+            axes: vec![wght_axis()],
+            ..FontSpace::default()
+        };
+        let master_order = populate_space_from_source(&mut synth_space, &font).unwrap();
+        synth_space.sources.remove(1);
+        synth_space.sources.push(SourceLocation {
+            pool_idx: master_order.len(),
+            style_name: "SynthNear".into(),
+            location: [(wght, DesignCoord::new(400.0 + 5e-10))]
+                .into_iter()
+                .collect(),
+        });
+        let axes = to_ir_axes(&synth_space.axes).unwrap();
+        let (resolved, default_idx) = resolve_sources(
+            &font,
+            &synth_space,
+            &axes,
+            &master_order,
+            master_order.len() + 1,
+            &font.masters[master_order[0]],
+        )
+        .unwrap();
+        assert_eq!(resolved[default_idx].style_name, "Alpha");
+        assert!(resolved[2].nloc.is_default());
+        synth_space.sources.remove(0);
+        assert!(matches!(
+            resolve_sources(
+                &font,
+                &synth_space,
+                &axes,
+                &master_order,
+                master_order.len() + 1,
+                &font.masters[master_order[0]],
+            ),
+            Err(Error::NoDefaultMaster)
+        ));
+    }
+
+    #[test]
+    fn test_build_named_instances_drops_folded_out_of_range_reversed_map() {
+        let slnt = Tag::new(b"slnt");
+        let mk = |name: &str, design: f64| InstanceLocation {
+            name: name.into(),
+            location: [(slnt, DesignCoord::new(design))].into_iter().collect(),
+        };
+        let space = FontSpace {
+            axes: vec![AxisConfig {
+                tag: "slnt".into(),
+                name: "Slant".into(),
+                min: -12.0,
+                default: 0.0,
+                max: 0.0,
+                map: vec![[-12.0, 12.0], [0.0, 0.0]],
+                stat: Vec::new(),
+            }],
+            instances: vec![
+                mk("FoldedBelow", -6.0),
+                mk("Upright", 0.0),
+                mk("HalfSlant", 6.0),
+                mk("FullSlant", 12.0),
+                mk("FoldedAbove", 18.0),
+                mk("FoldedMax", 24.0),
+            ],
+            ..FontSpace::default()
+        };
+        let axes = to_ir_axes(&space.axes).unwrap();
+        let instances = build_named_instances(&space, &axes);
+        let got: Vec<(&str, f64)> = instances
+            .iter()
+            .map(|i| (i.name.as_str(), i.location.get(slnt).unwrap().to_f64()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("Upright", 0.0), ("HalfSlant", -6.0), ("FullSlant", -12.0)]
+        );
+    }
+
+    #[test]
+    fn test_build_global_metrics_isolates_chosen_default_from_snapped_duplicate() {
+        use fontir::ir::GlobalMetric;
+
+        let font = Font::load_from_string(
+            r#"{
+.formatVersion = 3;
+axes = ({ name = Weight; tag = wght; });
+familyName = "Dup Default Metrics";
+fontMaster = (
+  {
+    axesValues = (400);
+    customParameters = (
+      { name = typoAscender; value = 880; },
+      { name = hheaAscender; value = 910; }
+    );
+    id = "M0";
+    metricValues = ( { pos = 880; }, { pos = 700; }, { pos = -120; } );
+    name = Alpha;
+  },
+  {
+    axesValues = (400);
+    customParameters = (
+      { name = typoAscender; value = 600; },
+      { name = winAscent; value = 1500; },
+      { name = underlinePosition; value = -250; }
+    );
+    id = "M1";
+    metricValues = ( { pos = 600; }, { pos = 500; }, { pos = -300; } );
+    name = Beta;
+  },
+  {
+    axesValues = (700);
+    customParameters = ({ name = typoAscender; value = 920; });
+    id = "M2";
+    metricValues = ( { pos = 920; }, { pos = 720; }, { pos = -100; } );
+    name = Bold;
+  }
+);
+glyphs = (
+  {
+    glyphname = ".notdef";
+    layers = (
+      { layerId = "M0"; width = 1000; },
+      { layerId = "M2"; width = 1000; }
+    );
+  },
+  {
+    glyphname = "beta_only";
+    layers = (
+      { layerId = "M1"; width = 1000; },
+      { layerId = "M2"; width = 1000; }
+    );
+  }
+);
+metrics = ({ type = ascender; }, { type = "cap height"; }, { type = descender; });
+unitsPerEm = 1000;
+versionMajor = 1;
+versionMinor = 0;
+}"#,
+        )
+        .unwrap();
+        let wght = Tag::new(b"wght");
+        let bold: NormalizedLocation = [(wght, NormalizedCoord::new(1.0))].into_iter().collect();
+
+        for (label, swap_order) in [("alpha_then_beta", false), ("beta_then_alpha", true)] {
+            let mut space = FontSpace {
+                axes: vec![AxisConfig {
+                    tag: "wght".into(),
+                    name: "Weight".into(),
+                    min: 400.0,
+                    default: 400.0,
+                    max: 700.0,
+                    map: Vec::new(),
+                    stat: Vec::new(),
+                }],
+                ..FontSpace::default()
+            };
+            let master_order = populate_space_from_source(&mut space, &font).unwrap();
+            let alpha_pos = space
+                .sources
+                .iter()
+                .position(|s| s.style_name == "Alpha")
+                .unwrap();
+            let beta_pos = space
+                .sources
+                .iter()
+                .position(|s| s.style_name == "Beta")
+                .unwrap();
+            let alpha_pool = space.sources[alpha_pos].pool_idx;
+            let beta_pool = space.sources[beta_pos].pool_idx;
+            let bold_pool = space
+                .sources
+                .iter()
+                .find(|s| s.style_name == "Bold")
+                .unwrap()
+                .pool_idx;
+            space.sources[alpha_pos]
+                .location
+                .insert(wght, DesignCoord::new(400.0));
+            space.sources[beta_pos]
+                .location
+                .insert(wght, DesignCoord::new(400.0 + 5e-10));
+            if swap_order {
+                space.sources.swap(alpha_pos, beta_pos);
+            }
+
+            let mut notdef_layers = vec![None; master_order.len()];
+            notdef_layers[alpha_pool] = Some(ir::GlyphInstance::default());
+            notdef_layers[bold_pool] = Some(ir::GlyphInstance::default());
+            let mut beta_layers = vec![None; master_order.len()];
+            beta_layers[beta_pool] = Some(ir::GlyphInstance::default());
+            beta_layers[bold_pool] = Some(ir::GlyphInstance::default());
+            let pool = Arc::new(vec![notdef_layers, beta_layers]);
+            let specs = vec![
+                InMemoryGlyphSpec {
+                    glyph_name: GlyphName::new(".notdef"),
+                    orig_glyph_idx: 0,
+                    export: true,
+                    codepoints: HashSet::new(),
+                },
+                InMemoryGlyphSpec {
+                    glyph_name: GlyphName::new("beta_only"),
+                    orig_glyph_idx: 1,
+                    export: true,
+                    codepoints: HashSet::new(),
+                },
+            ];
+            let src = InMemoryFontSource::try_new(FontSourceBuildArgs {
+                source: &font,
+                diag_path: Path::new("out.ttf"),
+                family_name_override: None,
+                space: &space,
+                master_order: &master_order,
+                total_masters: master_order.len(),
+                glyph_pool: pool,
+                glyph_specs: specs,
+                fea_content: String::new(),
+            })
+            .unwrap();
+            let (meta, _) = take_once(&src.static_metadata, "static metadata").unwrap();
+            let metrics = take_once(&src.global_metrics, "global metrics").unwrap();
+            let origin = origin_normalized_location(&meta.axes);
+
+            assert_eq!(
+                metrics.get(GlobalMetric::Ascender, &origin).into_inner(),
+                880.0,
+                "{label}"
+            );
+            assert_eq!(
+                metrics.get(GlobalMetric::CapHeight, &origin).into_inner(),
+                700.0,
+                "{label}"
+            );
+            assert_eq!(
+                metrics.get(GlobalMetric::Descender, &origin).into_inner(),
+                -120.0,
+                "{label}"
+            );
+            assert_eq!(
+                metrics
+                    .get(GlobalMetric::Os2TypoAscender, &origin)
+                    .into_inner(),
+                880.0,
+                "{label}"
+            );
+            assert_eq!(
+                metrics
+                    .get(GlobalMetric::HheaAscender, &origin)
+                    .into_inner(),
+                910.0,
+                "{label}"
+            );
+            assert_eq!(
+                metrics
+                    .get(GlobalMetric::Os2WinAscent, &origin)
+                    .into_inner(),
+                1080.0,
+                "{label}"
+            );
+            assert_eq!(
+                metrics
+                    .get(GlobalMetric::UnderlinePosition, &origin)
+                    .into_inner(),
+                -75.0,
+                "{label}"
+            );
+            assert_eq!(
+                metrics
+                    .get(GlobalMetric::Os2TypoAscender, &bold)
+                    .into_inner(),
+                920.0,
+                "{label}"
+            );
+            assert_eq!(
+                metrics.deltas(GlobalMetric::Os2TypoAscender).len(),
+                2,
+                "{label}"
+            );
+        }
     }
 }

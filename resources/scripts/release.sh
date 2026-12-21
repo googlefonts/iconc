@@ -13,7 +13,7 @@ Usage:
   ./resources/scripts/release.sh [-n|--dry-run] iconc
 
 With -n/--dry-run, dry-runs 'cargo release publish' only and skips tag/push.
-Typically run from an up-to-date main branch after bump-version.sh.
+Must be run from an up-to-date main branch after bump-version.sh.
 EOF
 }
 
@@ -41,12 +41,12 @@ fi
 cd "${REPO_ROOT}"
 
 echo "Dry run (publish)..."
-cargo release publish --manifest-path "${MANIFEST_PATH}" "${crate_args[@]}"
+cargo release publish --allow-branch main --manifest-path "${MANIFEST_PATH}" "${crate_args[@]}"
 
 if (( dry_run == 1 )); then
   echo "Dry run complete; skipped:"
-  echo "  cargo release tag -x --manifest-path \"${MANIFEST_PATH}\" ${crate_args[*]}"
-  echo "  cargo release push -x --manifest-path \"${MANIFEST_PATH}\" ${crate_args[*]}"
+  echo "  cargo release tag -x --allow-branch main --manifest-path \"${MANIFEST_PATH}\" ${crate_args[*]}"
+  echo "  cargo release push -x --allow-branch main --manifest-path \"${MANIFEST_PATH}\" ${crate_args[*]}"
   exit 0
 fi
 

@@ -296,14 +296,24 @@ fn glyph_curve_kind<'a>(
 
 fn classify_nodes(nodes: &[Node]) -> CurveKind {
     let mut kind = CurveKind::LinesOnly;
+    let mut has_on_curve = false;
+    let mut has_off_curve = false;
     for node in nodes {
         match BaseNodeKind::from(node.node_type) {
             BaseNodeKind::Curve => return CurveKind::Cubic,
-            BaseNodeKind::QCurve => kind = CurveKind::Quadratic,
-            BaseNodeKind::Line | BaseNodeKind::OffCurve => {}
+            BaseNodeKind::QCurve => {
+                has_on_curve = true;
+                kind = CurveKind::Quadratic;
+            }
+            BaseNodeKind::Line => has_on_curve = true,
+            BaseNodeKind::OffCurve => has_off_curve = true,
         }
     }
-    kind
+    if has_off_curve && !has_on_curve {
+        CurveKind::Quadratic
+    } else {
+        kind
+    }
 }
 
 fn flatten_master<'a>(
@@ -408,9 +418,10 @@ fn flatten_component<'a>(
 /// "Apply Rounding": rounds every node except pre-converted TrueType off-curves.
 /// Returns a borrowed slice when every coordinate is already integral.
 fn round_nodes(nodes: &[Node]) -> Cow<'_, [Node]> {
-    if nodes
-        .iter()
-        .all(|n| n.pt.x.fract() == 0.0 && n.pt.y.fract() == 0.0)
+    if nodes.iter().all(|n| !n.is_on_curve())
+        || nodes
+            .iter()
+            .all(|n| n.pt.x.fract() == 0.0 && n.pt.y.fract() == 0.0)
     {
         return Cow::Borrowed(nodes);
     }
@@ -820,5 +831,154 @@ versionMinor = 0;
             m0.contours[0].elements()[0],
             PathEl::MoveTo(Point::new(220.0, 240.0))
         );
+    }
+
+    #[test]
+    fn test_all_offcurve_contours_classified_quadratic_and_preserved_in_builtin() {
+        let off2 = "((100.25,200.75,o),(300.75,400.25,o))";
+        let off3 = "((100.25,100.75,o),(200.75,300.25,o),(300.25,100.75,o))";
+        let off4 = "((100.25,100.25,o),(300.75,100.25,o),(300.75,300.75,o),(100.25,300.75,o))";
+        let cubic = "((400,400,l),(500,400,o),(600,500,o),(600,600,cs),(400,600,l))";
+        let glyphs = format!(
+            r#"
+{{
+  glyphname = pure_off3;
+  layers = (
+    {{ layerId = "M0"; shapes = ({{ closed = 1; nodes = {off3}; }}); width = 960; }},
+    {{ layerId = "M1"; shapes = ({{ closed = 1; nodes = {off3}; }}); width = 960; }}
+  );
+}},
+{{
+  glyphname = mixed_off;
+  layers = (
+    {{
+      layerId = "M0";
+      shapes = (
+        {{ closed = 1; nodes = {off2}; }},
+        {{ closed = 1; nodes = {off3}; }},
+        {{ closed = 1; nodes = {off4}; }},
+        {{ closed = 1; nodes = {cubic}; }}
+      );
+      width = 960;
+    }},
+    {{
+      layerId = "M1";
+      shapes = (
+        {{ closed = 1; nodes = {off2}; }},
+        {{ closed = 1; nodes = {off3}; }},
+        {{ closed = 1; nodes = {off4}; }},
+        {{ closed = 1; nodes = {cubic}; }}
+      );
+      width = 960;
+    }}
+  );
+}},
+{{
+  glyphname = mismatched_off;
+  layers = (
+    {{
+      layerId = "M0";
+      shapes = ({{ closed = 1; nodes = {off3}; }}, {{ closed = 1; nodes = {cubic}; }});
+      width = 960;
+    }},
+    {{
+      layerId = "M1";
+      shapes = ({{ closed = 1; nodes = {off4}; }}, {{ closed = 1; nodes = {cubic}; }});
+      width = 960;
+    }}
+  );
+}}"#
+        );
+        let font = test_font(&glyphs);
+
+        let (pure, handling) =
+            convert_glyph_masters(&font, "pure_off3", &[0, 1], CurveMode::Fontc).unwrap();
+        assert_eq!(handling, CurveHandling::Quadratic);
+        let expected_off3 = [
+            PathEl::MoveTo(Point::new(200.25, 100.75)),
+            PathEl::QuadTo(Point::new(100.25, 100.75), Point::new(150.5, 200.5)),
+            PathEl::QuadTo(Point::new(200.75, 300.25), Point::new(250.5, 200.5)),
+            PathEl::QuadTo(Point::new(300.25, 100.75), Point::new(200.25, 100.75)),
+            PathEl::ClosePath,
+        ];
+        assert_eq!(
+            pure[0].as_ref().unwrap().contours[0].elements(),
+            expected_off3.as_slice()
+        );
+
+        let (mixed_b, _) =
+            convert_glyph_masters(&font, "mixed_off", &[0, 1], CurveMode::Builtin).unwrap();
+        let (mixed_f, _) =
+            convert_glyph_masters(&font, "mixed_off", &[0, 1], CurveMode::Fontc).unwrap();
+        let mb = mixed_b[0].as_ref().unwrap();
+        let mf = mixed_f[0].as_ref().unwrap();
+        assert_eq!(mb.contours[0].elements(), mf.contours[0].elements());
+        assert_eq!(mb.contours[1].elements(), expected_off3.as_slice());
+        assert_eq!(mb.contours[2].elements(), mf.contours[2].elements());
+        assert_eq!(mb.contours[0].elements().len(), 4);
+        assert_eq!(mb.contours[2].elements().len(), 6);
+
+        let (mismatched_b, _) =
+            convert_glyph_masters(&font, "mismatched_off", &[0, 1], CurveMode::Builtin).unwrap();
+        assert_eq!(
+            mismatched_b[0].as_ref().unwrap().contours[0].elements(),
+            expected_off3.as_slice()
+        );
+        assert_eq!(
+            mismatched_b[1].as_ref().unwrap().contours[0].elements(),
+            mf.contours[2].elements()
+        );
+    }
+
+    #[test]
+    fn test_builtin_non_two_offcurve_curve_and_line_segments() {
+        let glyphs = r#"
+{
+  glyphname = one_off_curve;
+  layers = (
+    { layerId = "M0"; shapes = ({ closed = 1; nodes = ((0,0,l),(200,400,o),(400,0,c)); }); width = 960; }
+  );
+},
+{
+  glyphname = three_off_curve;
+  layers = (
+    { layerId = "M0"; shapes = ({ closed = 1; nodes = ((0,0,l),(100,200,o),(200,300,o),(300,200,o),(400,0,c)); }); width = 960; }
+  );
+},
+{
+  glyphname = line_with_off;
+  layers = (
+    {
+      layerId = "M0";
+      shapes = (
+        { closed = 1; nodes = ((0,0,l),(100,200,o),(200,0,l)); },
+        { closed = 1; nodes = ((400,400,l),(500,400,o),(600,500,o),(600,600,c)); }
+      );
+      width = 960;
+    }
+  );
+}"#;
+        let font = test_font(glyphs);
+
+        let (one_off, _) =
+            convert_glyph_masters(&font, "one_off_curve", &[0], CurveMode::Builtin).unwrap();
+        assert_eq!(
+            one_off[0].as_ref().unwrap().contours[0].elements(),
+            &[
+                PathEl::MoveTo(Point::new(0.0, 0.0)),
+                PathEl::QuadTo(Point::new(200.0, 400.0), Point::new(400.0, 0.0)),
+                PathEl::LineTo(Point::new(0.0, 0.0)),
+                PathEl::ClosePath,
+            ]
+        );
+
+        assert!(matches!(
+            convert_glyph_masters(&font, "three_off_curve", &[0], CurveMode::Builtin),
+            Err(Error::Parse(_))
+        ));
+        assert!(matches!(
+            convert_glyph_masters(&font, "line_with_off", &[0], CurveMode::Builtin),
+            Err(Error::Parse(_))
+        ));
     }
 }

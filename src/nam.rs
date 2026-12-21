@@ -41,15 +41,22 @@ impl CodepointMap {
     }
 
     /// Returns the sorted, deduplicated codepoints assigned to `name`, if present.
+    ///
+    /// Leading ASCII digits are normalized (`10k` -> `_10k`) and empty or single-character ASCII
+    /// names return `None`, matching [`CodepointMap::insert`].
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&[u32]> {
-        self.0.get(name).map(Vec::as_slice)
+        let key = normalize_codepoint_key(name)?;
+        self.0.get(key.as_ref()).map(Vec::as_slice)
     }
 
     /// Returns `true` if `name` has at least one assigned codepoint.
+    ///
+    /// Leading ASCII digits are normalized (`10k` -> `_10k`) and empty or single-character ASCII
+    /// names return `false`, matching [`CodepointMap::insert`].
     #[must_use]
     pub fn contains_key(&self, name: &str) -> bool {
-        self.0.contains_key(name)
+        normalize_codepoint_key(name).is_some_and(|key| self.0.contains_key(key.as_ref()))
     }
 
     /// Validates `cp` as a Unicode scalar value (rejecting surrogates and values above
@@ -87,9 +94,10 @@ impl CodepointMap {
     }
 
     /// Moves codepoints assigned to alias glyph names onto their canonical terminal target glyphs,
-    /// resolving multi-hop chains (`a -> b -> target`) regardless of iteration order, skipping
-    /// aliases whose terminal target does not satisfy `target_exists`, and leaving cyclic chains
-    /// untouched. Returns the normalized alias keys whose entries were removed.
+    /// skipping empty and single-byte ASCII alias keys (including `"0"`..`"9"`), resolving
+    /// multi-hop chains (`a -> b -> target`) regardless of iteration order, skipping aliases whose
+    /// terminal target does not satisfy `target_exists`, and leaving cyclic chains untouched.
+    /// Returns the normalized alias keys whose entries were removed.
     pub(crate) fn merge_aliases<'a, I, F>(
         &mut self,
         aliases: I,
@@ -101,8 +109,10 @@ impl CodepointMap {
     {
         let mut map: HashMap<Cow<'a, str>, Cow<'a, str>> = HashMap::new();
         for (a, t) in aliases {
-            map.entry(normalize_glyph_name(a))
-                .or_insert_with(|| normalize_glyph_name(t));
+            let Some(norm_a) = normalize_codepoint_key(a) else {
+                continue;
+            };
+            map.entry(norm_a).or_insert_with(|| normalize_glyph_name(t));
         }
         let max_hops = map.len();
         let mut removed = HashSet::new();
@@ -131,10 +141,10 @@ impl CodepointMap {
     }
 
     fn insert_valid(&mut self, raw_name: &str, cp: u32) {
-        if is_ignored_glyph_name(raw_name) {
+        let Some(key) = normalize_codepoint_key(raw_name) else {
             return;
-        }
-        match normalize_glyph_name(raw_name) {
+        };
+        match key {
             Cow::Owned(key) => {
                 self.0
                     .entry(key)
@@ -187,8 +197,24 @@ pub(crate) fn normalize_glyph_name(raw: &str) -> Cow<'_, str> {
     }
 }
 
-/// Returns `true` if `alias` (or its leading-digit normalized equivalent `10k` <-> `_10k`) matches
-/// `excluded_glyphs` or `exclude_regex`.
+/// Normalizes `raw` for [`CodepointMap`] lookup and insertion (`10k` -> `_10k`), returning `None`
+/// for empty and single-byte ASCII names (which [`CodepointMap`] ignores).
+#[must_use]
+pub(crate) fn normalize_codepoint_key(raw: &str) -> Option<Cow<'_, str>> {
+    (!is_ignored_glyph_name(raw)).then(|| normalize_glyph_name(raw))
+}
+
+/// Strips a single leading `_` when followed by an ASCII digit (e.g. `_10k` -> `Some("10k")`),
+/// the inverse of [`normalize_glyph_name`].
+#[must_use]
+pub(crate) fn strip_leading_digit_underscore(name: &str) -> Option<&str> {
+    name.strip_prefix('_')
+        .filter(|s| s.as_bytes().first().is_some_and(u8::is_ascii_digit))
+}
+
+/// Returns `true` if `alias` (or its leading-digit normalized equivalent `10k` <-> `_10k`,
+/// excluding single-byte ASCII digits `"0"`..`"9"` <-> `"_0"`..`"_9"`) matches `excluded_glyphs`
+/// or `exclude_regex`.
 #[must_use]
 pub(crate) fn is_alias_excluded(
     alias: &str,
@@ -201,17 +227,20 @@ pub(crate) fn is_alias_excluded(
     if matches_name(alias) {
         return true;
     }
-    let normalized = normalize_glyph_name(alias);
-    if normalized != alias && matches_name(&normalized) {
+    if normalize_codepoint_key(alias)
+        .is_some_and(|normalized| normalized != alias && matches_name(&normalized))
+    {
         return true;
     }
-    alias
-        .strip_prefix('_')
-        .filter(|s| s.as_bytes().first().is_some_and(u8::is_ascii_digit))
+    strip_leading_digit_underscore(alias)
+        .filter(|raw| !is_ignored_glyph_name(raw))
         .is_some_and(matches_name)
 }
 
-fn is_ignored_glyph_name(raw_name: &str) -> bool {
+/// Returns `true` for empty and single-byte ASCII glyph names, which are excluded from
+/// [`CodepointMap`] entries and leading-digit alias target matching.
+#[must_use]
+pub(crate) fn is_ignored_glyph_name(raw_name: &str) -> bool {
     raw_name.is_empty() || (raw_name.len() == 1 && raw_name.is_ascii())
 }
 
@@ -421,5 +450,89 @@ U+E855 alarm
         assert!(is_alias_excluded("30k", &HashSet::new(), Some(&regex)));
         assert!(is_alias_excluded("_40k", &HashSet::new(), Some(&regex)));
         assert!(!is_alias_excluded("50k", &excluded, Some(&regex)));
+    }
+
+    #[test]
+    fn test_codepoint_map_normalizes_leading_digit_lookups() {
+        let mut map = CodepointMap::new();
+        map.insert("10k", 0xE951).unwrap();
+        map.insert("_1", 0xE001).unwrap();
+
+        assert_eq!(map.get("10k"), Some([0xE951].as_slice()));
+        assert_eq!(map.get("_10k"), Some([0xE951].as_slice()));
+        assert!(map.contains_key("10k"));
+        assert!(map.contains_key("_10k"));
+
+        // Single-byte ASCII names and empty names stay ignored and do not alias `_1`.
+        assert_eq!(map.get("_1"), Some([0xE001].as_slice()));
+        assert_eq!(map.get("1"), None);
+        assert!(!map.contains_key("1"));
+        assert_eq!(map.get(""), None);
+        assert!(!map.contains_key(""));
+
+        assert_eq!(strip_leading_digit_underscore("_10k"), Some("10k"));
+        assert_eq!(strip_leading_digit_underscore("10k"), None);
+        assert_eq!(strip_leading_digit_underscore("_home"), None);
+        assert_eq!(strip_leading_digit_underscore("_"), None);
+    }
+
+    #[test]
+    fn test_merge_aliases_skips_single_byte_ascii_digit_and_empty_keys() {
+        // `"1": "home"` must not hijack `_1`'s `.nam` entry or mark `_1` removed.
+        let mut hijack = CodepointMap::new();
+        hijack.insert("_1", 0xE001).unwrap();
+        hijack.insert("home", 0xE88A).unwrap();
+        let removed = hijack.merge_aliases([("1", "home"), ("", "home"), ("a", "home")], |_| true);
+        assert!(removed.is_empty());
+        assert_eq!(hijack.get("_1"), Some([0xE001].as_slice()));
+        assert_eq!(hijack.get("home"), Some([0xE88A].as_slice()));
+
+        // `"1"` must not shadow `"_1"` in `{"1": "home", "_1": "star"}`.
+        let mut shadow = CodepointMap::new();
+        shadow.insert("_1", 0xE001).unwrap();
+        shadow.insert("home", 0xE88A).unwrap();
+        shadow.insert("star", 0xE838).unwrap();
+        let removed = shadow.merge_aliases([("1", "home"), ("_1", "star")], |_| true);
+        assert_eq!(removed, HashSet::from(["_1".to_owned()]));
+        assert!(!shadow.contains_key("_1"));
+        assert_eq!(shadow.get("home"), Some([0xE88A].as_slice()));
+        assert_eq!(shadow.get("star"), Some([0xE001, 0xE838].as_slice()));
+
+        // `"1": "_1"` must not form a self-loop cancelling `one_icon -> _1`.
+        let mut chain = CodepointMap::new();
+        chain.insert("one_icon", 0xE002).unwrap();
+        chain.insert("_1", 0xE001).unwrap();
+        let removed = chain.merge_aliases([("one_icon", "_1"), ("1", "_1")], |_| true);
+        assert_eq!(removed, HashSet::from(["one_icon".to_owned()]));
+        assert!(!chain.contains_key("one_icon"));
+        assert_eq!(chain.get("_1"), Some([0xE001, 0xE002].as_slice()));
+    }
+
+    #[test]
+    fn test_is_alias_excluded_skips_single_digit_cross_matching() {
+        let empty = HashSet::new();
+        let excl_prefixed = HashSet::from(["_1"]);
+        let excl_bare = HashSet::from(["1"]);
+        let re_bare = RegexSet::new([r"^1$"]).unwrap();
+        let re_prefixed = RegexSet::new([r"^_1$"]).unwrap();
+
+        assert!(!is_alias_excluded("1", &excl_prefixed, None));
+        assert!(is_alias_excluded("_1", &excl_prefixed, None));
+        assert!(!is_alias_excluded("_1", &excl_bare, None));
+        assert!(is_alias_excluded("1", &excl_bare, None));
+        assert!(!is_alias_excluded("_1", &empty, Some(&re_bare)));
+        assert!(is_alias_excluded("1", &empty, Some(&re_bare)));
+        assert!(!is_alias_excluded("1", &empty, Some(&re_prefixed)));
+        assert!(is_alias_excluded("_1", &empty, Some(&re_prefixed)));
+
+        // Multi-character leading-digit names still cross-match.
+        let excl_10k_prefixed = HashSet::from(["_10k"]);
+        let excl_10k_bare = HashSet::from(["10k"]);
+        let re_10k_bare = RegexSet::new([r"^10k$"]).unwrap();
+        let re_10k_prefixed = RegexSet::new([r"^_10k$"]).unwrap();
+        assert!(is_alias_excluded("10k", &excl_10k_prefixed, None));
+        assert!(is_alias_excluded("_10k", &excl_10k_bare, None));
+        assert!(is_alias_excluded("_10k", &empty, Some(&re_10k_bare)));
+        assert!(is_alias_excluded("10k", &empty, Some(&re_10k_prefixed)));
     }
 }

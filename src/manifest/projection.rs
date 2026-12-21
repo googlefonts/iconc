@@ -144,6 +144,12 @@ pub(crate) fn project_glyphs<'g, S: AsRef<str>>(
                 Cow::Borrowed(_) => None,
             })
             .unwrap_or((identity_prio, Cow::Borrowed(gname)));
+        if matched_prio < identity_prio && export_name.is_empty() {
+            return Err(Error::InvalidConfig(format!(
+                "Rename rule '{}' produced an empty export name for glyph '{gname}'",
+                rename_rules[matched_prio].0.as_str()
+            )));
+        }
 
         winners
             .entry(export_name)
@@ -278,5 +284,30 @@ mod tests {
         let keys: Vec<&str> = resolved.rename.keys().copied().collect();
         assert_eq!(keys, vec![r"\.swap$", r"\.extra$"]);
         assert_eq!(resolved.rename.get(r"\.swap$"), Some(&""));
+    }
+
+    #[test]
+    fn project_glyphs_rejects_rename_producing_empty_name() {
+        let proj = ResolvedProjection {
+            exclude: Vec::new(),
+            exclude_glyphs: HashSet::new(),
+            rename: IndexMap::from([(r"\.alt$", "")]),
+            exclude_siblings: Vec::new(),
+        };
+        let err = project_glyphs(&[".alt"], &proj).expect_err("empty rename must error");
+        assert!(matches!(err, Error::InvalidConfig(_)), "{err:?}");
+
+        // Excluded glyphs are skipped before `rename` runs.
+        let excluded_proj = ResolvedProjection {
+            exclude: Vec::new(),
+            exclude_glyphs: HashSet::from([".alt"]),
+            rename: IndexMap::from([(r"\.alt$", "")]),
+            exclude_siblings: Vec::new(),
+        };
+        assert!(
+            project_glyphs(&[".alt"], &excluded_proj)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

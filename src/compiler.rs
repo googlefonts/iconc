@@ -2,13 +2,17 @@
 
 use crate::CodepointsLoader;
 use crate::error::{Error, Result};
+use crate::features::LigatureConfig;
 use crate::fileio::{FileProvider, StdFileProvider};
 use crate::glyphs_loader::load_glyphs_font_with;
 use crate::ir_source::InMemoryGlyphSpec;
 use crate::manifest::{
     SourceConfig, TargetConfig, is_blank_path, project_glyphs, resolve_target_projection,
 };
-use crate::nam::{CodepointMap, is_alias_excluded};
+use crate::nam::{
+    CodepointMap, is_alias_excluded, is_ignored_glyph_name, normalize_codepoint_key,
+    strip_leading_digit_underscore,
+};
 use crate::pipeline::{self, BuildPlan, CloneTargetSpec, FontTargetSpec};
 use crate::space::{FontSpace, parse_axis_mappings, parse_manual_rules};
 use crate::split_glyph_base;
@@ -198,13 +202,6 @@ impl<'a> Compiler<'a> {
                 "--source override path must not be empty".into(),
             ));
         }
-        if let Some(cp) = self.options.codepoints_path.as_deref()
-            && is_blank_path(cp)
-        {
-            return Err(Error::InvalidConfig(
-                "--codepoints override path must not be empty".into(),
-            ));
-        }
         if self.options.source.is_some() && manifests.len() > 1 {
             return Err(Error::InvalidConfig(
                 "--source override cannot be used with multiple source manifests".into(),
@@ -218,6 +215,13 @@ impl<'a> Compiler<'a> {
         O: FnMut(BuiltFont) -> Result<()>,
     {
         let manifests = self.load_manifests()?;
+        if let Some(cp) = self.options.codepoints_path.as_deref()
+            && is_blank_path(cp)
+        {
+            return Err(Error::InvalidConfig(
+                "--codepoints override path must not be empty".into(),
+            ));
+        }
         let selected = self.resolve_selected_targets(&manifests)?;
         validate_unique_selected_outputs(&manifests, selected.as_ref())?;
 
@@ -238,16 +242,16 @@ impl<'a> Compiler<'a> {
             self.options.codepoints.as_ref(),
             self.options.codepoints_path.as_deref(),
         ) {
-            (None, Some(path)) => Some(match self.codepoints_loader {
+            (None, Some(path)) => Some(Arc::new(match self.codepoints_loader {
                 Some(load) => load(path, self.files)?,
                 None => CodepointMap::load_nam(path, self.files)?,
-            }),
+            })),
             _ => None,
         };
         let override_codepoints = self
             .options
             .codepoints
-            .as_deref()
+            .as_ref()
             .or(shared_override_codepoints.as_ref());
 
         for manifest in matching_manifests {
@@ -328,7 +332,7 @@ fn build_plan_for_manifest(
     manifest: &SourceConfig,
     selected: Option<&HashSet<&str>>,
     opts: &CompileOptions,
-    override_codepoints: Option<&CodepointMap>,
+    override_codepoints: Option<&Arc<CodepointMap>>,
     output_dir: Option<&Path>,
     files: &dyn FileProvider,
     codepoints_loader: Option<&CodepointsLoader>,
@@ -372,35 +376,16 @@ fn build_plan_for_manifest(
     let loaded_codepoints = if override_codepoints.is_some() {
         None
     } else if let Some(p) = manifest.codepoints.as_deref() {
-        Some(match codepoints_loader {
+        Some(Arc::new(match codepoints_loader {
             Some(load) => load(p, files)?,
             None => CodepointMap::load_nam(p, files)?,
-        })
+        }))
     } else {
         None
     };
-    let raw_codepoints = override_codepoints.or(loaded_codepoints.as_ref());
-    let shared_merged_codepoints = raw_codepoints.and_then(|base| {
-        let lig = manifest.ligatures.as_ref()?;
-        if lig.aliases.is_empty() {
-            return None;
-        }
-        let mut merged = base.clone();
-        let removed = merged.merge_aliases(
-            lig.aliases.iter().map(|(a, t)| (a.as_str(), t.as_str())),
-            |t| source.glyphs.contains_key(t),
-        );
-        Some((merged, removed))
-    });
-    let ctx = TargetPlanContext {
-        source,
-        manifest,
-        raw_codepoints,
-        shared_merged_codepoints: shared_merged_codepoints.as_ref(),
-        output_dir,
-    };
-
-    let targets = manifest
+    let raw_codepoints_arc = override_codepoints.or(loaded_codepoints.as_ref());
+    let raw_codepoints = raw_codepoints_arc.map(Arc::as_ref);
+    let selected_targets: Vec<(&str, &TargetConfig, bool, Vec<CloneTargetSpec>)> = manifest
         .targets
         .iter()
         .filter(|(_, target)| target.clone_of.is_none())
@@ -409,6 +394,41 @@ fn build_plan_for_manifest(
             let clones = clones_by_base.remove(id.as_str()).unwrap_or_default();
             (emit_base || !clones.is_empty()).then_some((id.as_str(), target, emit_base, clones))
         })
+        .collect();
+    let needs_shared_merged = selected_targets.iter().any(|(_, target, _, _)| {
+        let proj = resolve_target_projection(target, &manifest.presets);
+        target.drop_axes.is_empty()
+            && proj.exclude.is_empty()
+            && proj.exclude_glyphs.is_empty()
+            && proj.rename.is_empty()
+            && proj.exclude_siblings.is_empty()
+    });
+    let shared_merged_codepoints = if needs_shared_merged {
+        raw_codepoints.and_then(|base| {
+            let lig = manifest.ligatures.as_ref()?;
+            if lig.aliases.is_empty() {
+                return None;
+            }
+            let mut merged = base.clone();
+            let removed = merged.merge_aliases(
+                lig.aliases.iter().map(|(a, t)| (a.as_str(), t.as_str())),
+                |t| source_has_normalized_glyph(source, t),
+            );
+            Some((merged, removed))
+        })
+    } else {
+        None
+    };
+    let ctx = TargetPlanContext {
+        source,
+        manifest,
+        raw_codepoints,
+        shared_merged_codepoints: shared_merged_codepoints.as_ref(),
+        output_dir,
+    };
+
+    let targets = selected_targets
+        .into_iter()
         .map(|(id, target, emit_base, clones)| ctx.build_target_spec(id, target, emit_base, clones))
         .collect::<Result<Vec<_>>>()?;
 
@@ -417,11 +437,15 @@ fn build_plan_for_manifest(
         .as_ref()
         .map(|r| r.auto.clone())
         .unwrap_or_default();
+    let deferred_codepoints = raw_codepoints_arc
+        .filter(|_| targets.iter().any(|t| t.defer_alias_merge))
+        .cloned();
 
     Ok(BuildPlan {
         space,
         parallel_fonts: opts.parallel_fonts,
         ligatures: manifest.ligatures.clone(),
+        raw_codepoints: deferred_codepoints,
         auto_rules,
         targets,
     })
@@ -441,13 +465,16 @@ struct ResolvedCodepoints<'a> {
 }
 
 impl TargetPlanContext<'_> {
-    fn resolve_codepoints(
+    fn resolve_codepoints<'g, I>(
         &self,
         excluded: &HashSet<&str>,
         exclude_regex: Option<&RegexSet>,
         has_renames_or_siblings: bool,
-        exported_names: &HashSet<&str>,
-    ) -> Option<ResolvedCodepoints<'_>> {
+        export_names: impl FnOnce() -> I,
+    ) -> Option<ResolvedCodepoints<'_>>
+    where
+        I: IntoIterator<Item = &'g str>,
+    {
         let base = self.raw_codepoints?;
         let Some(lig) = self
             .manifest
@@ -470,14 +497,8 @@ impl TargetPlanContext<'_> {
                 removed_aliases: Some(Cow::Borrowed(removed)),
             });
         }
-        let mut merged = base.clone();
-        let removed = merged.merge_aliases(
-            lig.aliases
-                .iter()
-                .filter(|(alias, _)| !is_alias_excluded(alias, excluded, exclude_regex))
-                .map(|(a, t)| (a.as_str(), t.as_str())),
-            |t| exported_names.contains(t),
-        );
+        let (merged, removed) =
+            merge_target_aliases(base, lig, excluded, exclude_regex, export_names());
         Some(ResolvedCodepoints {
             map: Cow::Owned(merged),
             removed_aliases: Some(Cow::Owned(removed)),
@@ -506,33 +527,65 @@ impl TargetPlanContext<'_> {
             .transpose()?;
         let has_renames_or_siblings =
             !projection.rename.is_empty() || !projection.exclude_siblings.is_empty();
-        let exported_names: HashSet<&str> = if has_aliases && self.raw_codepoints.is_some() {
-            projected.iter().map(|g| g.export_name.as_ref()).collect()
+        let defer_alias_merge =
+            !target.drop_axes.is_empty() && has_aliases && self.raw_codepoints.is_some();
+        let merged_codepoints = if defer_alias_merge {
+            None
         } else {
-            HashSet::new()
+            self.resolve_codepoints(
+                &projection.exclude_glyphs,
+                exclude_regex.as_ref(),
+                has_renames_or_siblings,
+                || projected.iter().map(|g| g.export_name.as_ref()),
+            )
         };
-        let merged_codepoints = self.resolve_codepoints(
-            &projection.exclude_glyphs,
-            exclude_regex.as_ref(),
-            has_renames_or_siblings,
-            &exported_names,
-        );
+        let external = merged_codepoints
+            .as_ref()
+            .map(|c| c.map.as_ref())
+            .or(self.raw_codepoints);
+        let removed_aliases = merged_codepoints
+            .as_ref()
+            .and_then(|c| c.removed_aliases.as_deref());
         let excluded_glyphs: HashSet<String> = projection
             .exclude_glyphs
             .iter()
             .map(|&s| s.to_owned())
             .collect();
+        let is_unfiltered = projection.exclude.is_empty()
+            && projection.exclude_glyphs.is_empty()
+            && !has_renames_or_siblings;
+        let has_external = external.is_some() || removed_aliases.is_some();
+        let prefixed_exports: HashSet<&str> = if !is_unfiltered
+            && has_external
+            && projected
+                .iter()
+                .any(|g| is_unprefixed_leading_digit_base(g.export_name.as_ref()))
+        {
+            projected
+                .iter()
+                .map(|g| g.export_name.as_ref())
+                .filter(|name| is_prefixed_leading_digit_base(name))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let glyphs = projected
-            .into_iter()
+            .iter()
             .map(|g| InMemoryGlyphSpec {
                 codepoints: resolve_target_codepoints(
-                    &g.export_name,
+                    g.export_name.as_ref(),
                     g.source_name,
                     self.source,
-                    merged_codepoints.as_ref().map(|c| c.map.as_ref()),
-                    merged_codepoints
-                        .as_ref()
-                        .and_then(|c| c.removed_aliases.as_deref()),
+                    self.raw_codepoints,
+                    external,
+                    removed_aliases,
+                    |prefixed| {
+                        if is_unfiltered {
+                            self.source.glyphs.contains_key(prefixed)
+                        } else {
+                            prefixed_exports.contains(prefixed)
+                        }
+                    },
                 ),
                 glyph_name: GlyphName::from(g.export_name.as_ref()),
                 orig_glyph_idx: g.source_idx,
@@ -546,6 +599,7 @@ impl TargetPlanContext<'_> {
             emit_base,
             drop_axes: target.drop_axes.clone(),
             glyphs,
+            defer_alias_merge,
             excluded_glyphs,
             exclude_regex,
             family_name: target
@@ -566,15 +620,71 @@ fn join_output_path(output_dir: Option<&Path>, rel: &Path) -> PathBuf {
     }
 }
 
-fn resolve_target_codepoints(
+/// Clones `base` and merges non-excluded `ligatures.aliases` whose normalized terminal target
+/// matches a surviving glyph in `export_names`, returning the merged map and removed alias keys.
+pub(crate) fn merge_target_aliases<'g>(
+    base: &CodepointMap,
+    ligatures: &LigatureConfig,
+    excluded: &HashSet<&str>,
+    exclude_regex: Option<&RegexSet>,
+    export_names: impl IntoIterator<Item = &'g str>,
+) -> (CodepointMap, HashSet<String>) {
+    let exported: HashSet<Cow<'g, str>> = export_names
+        .into_iter()
+        .filter_map(normalize_codepoint_key)
+        .collect();
+    let mut merged = base.clone();
+    let removed = merged.merge_aliases(
+        ligatures
+            .aliases
+            .iter()
+            .filter(|(alias, _)| !is_alias_excluded(alias, excluded, exclude_regex))
+            .map(|(a, t)| (a.as_str(), t.as_str())),
+        |t| exported.contains(t),
+    );
+    (merged, removed)
+}
+
+/// Collects exported `_`-prefixed leading-digit base glyph names (e.g. `_10k`) only when at
+/// least one unprefixed leading-digit base glyph (e.g. `10k`) is also present in `names`,
+/// returning an empty unallocated set otherwise.
+pub(crate) fn collect_prefixed_digit_exports<'a, I>(names: I) -> HashSet<String>
+where
+    I: IntoIterator<Item = &'a str> + Clone,
+{
+    if !names
+        .clone()
+        .into_iter()
+        .any(is_unprefixed_leading_digit_base)
+    {
+        return HashSet::new();
+    }
+    names
+        .into_iter()
+        .filter(|name| is_prefixed_leading_digit_base(name))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Resolves the final Unicode codepoints for a projected glyph, combining `.nam` overrides,
+/// alias merges (retaining source unicodes when the canonical glyph was omitted from
+/// `raw_external`), `removed_aliases` suppression, and source fallback.
+///
+/// For an unprefixed leading-digit `export_name` (e.g. `10k`), skips looking up the normalized
+/// `_`-prefixed key (`_10k`) in `external`/`raw_external`/`removed_aliases` whenever
+/// `has_prefixed_export("_10k")` is `true`, so `_10k` takes precedence without `CmapConflict` and
+/// `10k` retains its own source unicode (or stays unencoded).
+pub(crate) fn resolve_target_codepoints(
     export_name: &str,
     source_name: &str,
     source: &Font,
+    raw_external: Option<&CodepointMap>,
     external: Option<&CodepointMap>,
     removed_aliases: Option<&HashSet<String>>,
+    has_prefixed_export: impl FnOnce(&str) -> bool,
 ) -> HashSet<u32> {
     if split_glyph_base(export_name).1.is_some() {
-        if external.is_some() {
+        if external.is_some() || raw_external.is_some() {
             return HashSet::new();
         }
         return source
@@ -583,12 +693,39 @@ fn resolve_target_codepoints(
             .map(|g| g.unicode.iter().copied().collect())
             .unwrap_or_default();
     }
-    if let Some(codes) = external.and_then(|m| m.get(export_name)) {
-        return codes.iter().copied().collect();
+    if (external.is_some() || removed_aliases.is_some())
+        && let Some(key) = normalize_codepoint_key(export_name)
+        && (key.as_ref() == export_name || !has_prefixed_export(key.as_ref()))
+    {
+        if let Some(ext) = external
+            && let Some(codes) = ext.get(key.as_ref())
+        {
+            let mut out: HashSet<u32> = codes.iter().copied().collect();
+            if raw_external
+                .is_some_and(|raw| !std::ptr::eq(raw, ext) && !raw.contains_key(key.as_ref()))
+            {
+                out.extend(source_fallback_codepoints(export_name, source_name, source));
+            }
+            return out;
+        }
+        if removed_aliases.is_some_and(|removed| removed.contains(key.as_ref())) {
+            return HashSet::new();
+        }
     }
-    if removed_aliases.is_some_and(|removed| removed.contains(export_name)) {
-        return HashSet::new();
-    }
+    source_fallback_codepoints(export_name, source_name, source)
+}
+
+fn is_unprefixed_leading_digit_base(name: &str) -> bool {
+    !is_ignored_glyph_name(name)
+        && name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && split_glyph_base(name).1.is_none()
+}
+
+fn is_prefixed_leading_digit_base(name: &str) -> bool {
+    strip_leading_digit_underscore(name).is_some() && split_glyph_base(name).1.is_none()
+}
+
+fn source_fallback_codepoints(export_name: &str, source_name: &str, source: &Font) -> HashSet<u32> {
     source
         .glyphs
         .get(export_name)
@@ -596,6 +733,12 @@ fn resolve_target_codepoints(
         .or_else(|| source.glyphs.get(source_name))
         .map(|g| g.unicode.iter().copied().collect())
         .unwrap_or_default()
+}
+
+fn source_has_normalized_glyph(source: &Font, normalized_target: &str) -> bool {
+    source.glyphs.contains_key(normalized_target)
+        || strip_leading_digit_underscore(normalized_target)
+            .is_some_and(|raw| !is_ignored_glyph_name(raw) && source.glyphs.contains_key(raw))
 }
 
 #[cfg(test)]
@@ -662,10 +805,264 @@ versionMinor = 0;
     fn removed_alias_does_not_fall_back_to_source_unicode() {
         let mut cp = CodepointMap::new();
         cp.insert("home", 0xE88A).unwrap();
+        let raw = cp.clone();
         let removed = cp.merge_aliases([("home", "home.fill")], |_| true);
         assert!(removed.contains("home"));
-        let resolved =
-            resolve_target_codepoints("home", "home", &tiny_font(), Some(&cp), Some(&removed));
+        let resolved = resolve_target_codepoints(
+            "home",
+            "home",
+            &tiny_font(),
+            Some(&raw),
+            Some(&cp),
+            Some(&removed),
+            |_| false,
+        );
         assert!(resolved.is_empty());
+    }
+
+    #[test]
+    fn unlisted_canonical_glyph_keeps_source_unicodes_with_merged_alias() {
+        let font = tiny_font();
+        let mut merged = CodepointMap::new();
+        merged.insert("house", 0xE001).unwrap();
+        merged.insert("dup_house", 0xE88A).unwrap();
+        let raw = merged.clone();
+        let removed = merged.merge_aliases([("house", "home"), ("dup_house", "home")], |_| true);
+        let resolved = resolve_target_codepoints(
+            "home",
+            "home",
+            &font,
+            Some(&raw),
+            Some(&merged),
+            Some(&removed),
+            |_| false,
+        );
+        assert_eq!(resolved, HashSet::from([0xE001, 0xE88A]));
+
+        // When `home` is explicitly listed in `.nam`, its source unicode is overridden as usual.
+        let mut listed = CodepointMap::new();
+        listed.insert("home", 0xE111).unwrap();
+        listed.insert("house", 0xE001).unwrap();
+        let raw_listed = listed.clone();
+        let removed_listed = listed.merge_aliases([("house", "home")], |_| true);
+        let resolved_listed = resolve_target_codepoints(
+            "home",
+            "home",
+            &font,
+            Some(&raw_listed),
+            Some(&listed),
+            Some(&removed_listed),
+            |_| false,
+        );
+        assert_eq!(resolved_listed, HashSet::from([0xE001, 0xE111]));
+    }
+
+    #[test]
+    fn leading_digit_export_name_resolves_codepoints_removed_aliases_and_targets() {
+        let plist = r#"{
+.formatVersion = 3;
+axes = ({ name = Fill; tag = FILL; }, { name = Weight; tag = wght; });
+familyName = "Digit Icons";
+fontMaster = (
+  { axesValues = (0, 80); id = "M_REG"; name = Regular; },
+  { axesValues = (0, 126); id = "M_BOLD"; name = Bold; }
+);
+glyphs = (
+  { glyphname = ".notdef"; layers = ({ layerId = "M_REG"; width = 960; }, { layerId = "M_BOLD"; width = 960; }); },
+  { glyphname = "home"; unicode = 59530; layers = ({ layerId = "M_REG"; width = 960; }, { layerId = "M_BOLD"; width = 960; }); },
+  { glyphname = "10k"; unicode = 59728; layers = ({ layerId = "M_REG"; width = 960; }, { layerId = "M_BOLD"; width = 960; }); },
+  { glyphname = "1"; unicode = 49; layers = ({ layerId = "M_REG"; width = 960; }, { layerId = "M_BOLD"; width = 960; }); },
+  { glyphname = "icon_20k"; unicode = 59744; layers = ({ layerId = "M_REG"; width = 960; }, { layerId = "M_BOLD"; width = 960; }); }
+);
+unitsPerEm = 960;
+versionMajor = 1;
+versionMinor = 0;
+}"#;
+        let font = Font::load_from_string(plist).expect("parse digit font");
+        let mut raw = CodepointMap::new();
+        raw.insert("10k", 0xE951).unwrap();
+        raw.insert("_1", 0xE001).unwrap();
+        raw.insert("ten_k_alias", 0xE952).unwrap();
+        raw.insert("twenty_k", 0xE961).unwrap();
+        let raw = Arc::new(raw);
+
+        // Unfiltered fast path matches `ten_k_alias -> 10k`, overrides `10k`, and keeps `1` at '1'.
+        let manifest: SourceConfig = serde_json::from_str(
+            r#"{
+  "source": "digit.glyphs",
+  "axes": [
+    { "tag": "FILL", "name": "Fill", "min": 0, "default": 0, "max": 1, "map": [[0, 0], [1, 100]] },
+    { "tag": "wght", "name": "Weight", "min": 400, "default": 400, "max": 700, "map": [[400, 80], [700, 126]] }
+  ],
+  "ligatures": {
+    "aliases": {
+      "ten_k_alias": "10k",
+      "twenty_k": "20k"
+    }
+  },
+  "targets": {
+    "full": { "output": "OUT/Full.ttf" },
+    "renamed": { "output": "OUT/Renamed.ttf", "rename": { "^icon_": "" } }
+  }
+}"#,
+        )
+        .unwrap();
+        let plan = build_plan_for_manifest(
+            &font,
+            &manifest,
+            None,
+            &CompileOptions::default(),
+            Some(&raw),
+            None,
+            &StdFileProvider,
+            None,
+        )
+        .unwrap();
+        let cp_of = |target_idx: usize, name: &str| {
+            plan.targets[target_idx]
+                .glyphs
+                .iter()
+                .find(|g| g.glyph_name.as_str() == name)
+                .unwrap()
+                .codepoints
+                .clone()
+        };
+        assert_eq!(cp_of(0, "10k"), HashSet::from([0xE951, 0xE952]));
+        assert_eq!(cp_of(0, "1"), HashSet::from([0x0031]));
+        // Renamed `icon_20k` -> `20k` (unlisted in `.nam`) keeps `0xE960` and receives `0xE961`.
+        assert_eq!(cp_of(1, "20k"), HashSet::from([0xE960, 0xE961]));
+        assert!(!plan.targets[0].defer_alias_merge);
+        assert!(plan.raw_codepoints.is_none());
+
+        // When `10k` itself is merged away as an alias, `removed_aliases` suppresses `0xE950`.
+        let mut merged = (*raw).clone();
+        let removed = merged.merge_aliases([("10k", "home")], |_| true);
+        assert!(removed.contains("_10k"));
+        assert!(
+            resolve_target_codepoints(
+                "10k",
+                "10k",
+                &font,
+                Some(&raw),
+                Some(&merged),
+                Some(&removed),
+                |_| false,
+            )
+            .is_empty()
+        );
+        // When `_10k` is also exported, `removed_aliases` for `_10k` does not wipe `10k`'s own
+        // source unicode, and `10k` does not claim `_10k`'s `.nam` codepoint.
+        assert_eq!(
+            resolve_target_codepoints(
+                "10k",
+                "10k",
+                &font,
+                Some(&raw),
+                Some(&merged),
+                Some(&removed),
+                |p| p == "_10k",
+            ),
+            HashSet::from([0xE950])
+        );
+        assert_eq!(
+            resolve_target_codepoints("10k", "10k", &font, Some(&raw), Some(&raw), None, |p| p
+                == "_10k",),
+            HashSet::from([0xE950])
+        );
+        assert_eq!(
+            resolve_target_codepoints(
+                "home",
+                "home",
+                &font,
+                Some(&raw),
+                Some(&merged),
+                Some(&removed),
+                |_| false,
+            ),
+            HashSet::from([0xE88A, 0xE951])
+        );
+    }
+
+    #[test]
+    fn list_targets_allows_blank_codepoints_path_while_compile_rejects_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = tmp.path().join("m.json");
+        std::fs::write(
+            &manifest,
+            r#"{"source":"missing.glyphs","targets":{"a":{"output":"OUT/A.ttf"}}}"#,
+        )
+        .unwrap();
+
+        for blank in ["", "   "] {
+            let listed = Compiler::new([manifest.clone()])
+                .with_options(CompileOptions {
+                    codepoints_path: Some(PathBuf::from(blank)),
+                    ..CompileOptions::default()
+                })
+                .list_targets()
+                .expect("list_targets must ignore blank codepoints_path");
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].id, "a");
+
+            let err = Compiler::new([manifest.clone()])
+                .with_options(CompileOptions {
+                    codepoints_path: Some(PathBuf::from(blank)),
+                    ..CompileOptions::default()
+                })
+                .compile()
+                .expect_err("compile must reject blank codepoints_path");
+            assert!(err.to_string().contains("--codepoints"), "got: {err}");
+        }
+
+        let src_err = Compiler::new([manifest])
+            .with_options(CompileOptions {
+                source: Some(PathBuf::from("   ")),
+                ..CompileOptions::default()
+            })
+            .list_targets()
+            .expect_err("list_targets must still reject blank source");
+        assert!(src_err.to_string().contains("--source"), "got: {src_err}");
+    }
+
+    #[test]
+    fn build_plan_defers_alias_merge_only_when_drop_axes_applies() {
+        let mut raw = CodepointMap::new();
+        raw.insert("house", 0xE001).unwrap();
+        let raw = Arc::new(raw);
+        let manifest: SourceConfig = serde_json::from_str(
+            r#"{
+  "source": "tiny.glyphs",
+  "axes": [
+    { "tag": "FILL", "name": "Fill", "min": 0, "default": 0, "max": 1, "map": [[0, 0], [1, 100]] },
+    { "tag": "wght", "name": "Weight", "min": 400, "default": 400, "max": 700, "map": [[400, 80], [700, 126]] }
+  ],
+  "ligatures": { "aliases": { "house": "home" } },
+  "targets": {
+    "full": { "output": "OUT/Full.ttf" },
+    "nofill": { "output": "OUT/NoFill.ttf", "drop_axes": ["FILL"] }
+  }
+}"#,
+        )
+        .unwrap();
+        let plan = build_plan_for_manifest(
+            &tiny_font(),
+            &manifest,
+            None,
+            &CompileOptions::default(),
+            Some(&raw),
+            None,
+            &StdFileProvider,
+            None,
+        )
+        .unwrap();
+        assert!(!plan.targets[0].defer_alias_merge);
+        assert!(plan.targets[1].defer_alias_merge);
+        assert!(plan.raw_codepoints.is_some());
+        let nofill_home = plan.targets[1]
+            .glyphs
+            .iter()
+            .find(|g| g.glyph_name.as_str() == "home")
+            .unwrap();
+        assert_eq!(nofill_home.codepoints, HashSet::from([0xE88A]));
     }
 }

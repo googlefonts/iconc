@@ -34,11 +34,42 @@ pub use crate::tt_convert::CurveMode;
 pub type CodepointsLoader = dyn Fn(&std::path::Path, &dyn FileProvider) -> Result<CodepointMap>;
 
 /// Splits `name` into `(base, Some(suffix))` at the first `.` after index 0, or `(name, None)`
-/// for unsuffixed glyphs and leading-dot glyphs such as `.notdef`.
+/// for unsuffixed glyphs (including leading-dot glyphs without a later `.`, such as `.notdef`).
 #[must_use]
 pub(crate) fn split_glyph_base(name: &str) -> (&str, Option<&str>) {
-    match name.find('.') {
-        Some(dot) if dot > 0 => (&name[..dot], Some(&name[dot + 1..])),
-        _ => (name, None),
+    let start = name.chars().next().map_or(0, char::len_utf8);
+    match name[start..].find('.') {
+        Some(rel) => {
+            let dot = start + rel;
+            (&name[..dot], Some(&name[dot + 1..]))
+        }
+        None => (name, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_glyph_base;
+
+    #[test]
+    fn split_glyph_base_handles_leading_dot_and_utf8() {
+        assert_eq!(split_glyph_base(""), ("", None));
+        assert_eq!(split_glyph_base("."), (".", None));
+        assert_eq!(split_glyph_base(".."), (".", Some("")));
+        assert_eq!(split_glyph_base(".notdef"), (".notdef", None));
+        assert_eq!(split_glyph_base(".notdef.alt"), (".notdef", Some("alt")));
+        assert_eq!(
+            split_glyph_base(".notdef.alt.fill"),
+            (".notdef", Some("alt.fill"))
+        );
+        assert_eq!(split_glyph_base("home"), ("home", None));
+        assert_eq!(split_glyph_base("home.fill"), ("home", Some("fill")));
+        assert_eq!(
+            split_glyph_base("home.alt.fill"),
+            ("home", Some("alt.fill"))
+        );
+        assert_eq!(split_glyph_base("é"), ("é", None));
+        assert_eq!(split_glyph_base("é.alt"), ("é", Some("alt")));
+        assert_eq!(split_glyph_base("日.alt.fill"), ("日", Some("alt.fill")));
     }
 }

@@ -2,7 +2,7 @@
 
 use super::{InMemoryGlyphSpec, ResolvedSource};
 use crate::postprocess::is_family_derived_name_id;
-use crate::space::{AxisConfig, FontSpace, to_ir_variations};
+use crate::space::{AxisConfig, FontSpace, axis_design_range, to_ir_variations};
 use fontdrasil::coords::{DesignLocation, NormalizedLocation, UserCoord, UserLocation};
 use fontdrasil::types::{Axes, Axis, GlyphName};
 use fontir::error::Error;
@@ -127,11 +127,17 @@ pub(super) fn build_named_instances(space: &FontSpace, axes: &Axes) -> Vec<Named
             let location = axes
                 .iter()
                 .map(|axis| {
-                    let coord = inst
-                        .location
-                        .get(axis.tag)
-                        .map(|v| v.to_user(&axis.converter))
-                        .unwrap_or(axis.default);
+                    let coord = match inst.location.get(axis.tag) {
+                        Some(v) => {
+                            let (axis_lo, axis_hi) = axis_design_range(axis);
+                            let design = v.to_f64();
+                            if !(axis_lo..=axis_hi).contains(&design) {
+                                return None;
+                            }
+                            v.to_user(&axis.converter)
+                        }
+                        None => axis.default,
+                    };
                     (axis.min <= coord && coord <= axis.max).then_some((axis.tag, coord))
                 })
                 .collect::<Option<UserLocation>>()?;
@@ -164,17 +170,42 @@ pub(super) fn build_stat_axes(space: &FontSpace, axes: &Axes) -> Vec<StatAxis> {
 }
 
 /// Records global metrics for authored masters (`pool_idx < num_authored`), skipping synthesized
-/// intermediate masters so `template_master` metrics do not skew `MVAR`. `fontbe` automatically
+/// intermediate masters so `template_master` metrics do not skew `MVAR`. At the default location
+/// across `axes`, only `resolved[default_idx]` is recorded (skipping any other authored master
+/// that also sits at exact `0.0` across all variable axes so duplicate snapped near-default
+/// masters cannot overwrite or mix the chosen default master's metrics). `fontbe` automatically
 /// omits `MVAR` when all masters share identical metrics and emits `MVAR` when metrics vary.
+///
+/// Returns [`Error::NoDefaultMaster`] if `resolved[default_idx]` is not an authored master
+/// sitting at the default location across `axes`, preventing empty-map or missing-default-region
+/// panics downstream.
 pub(super) fn build_global_metrics(
     resolved: &[ResolvedSource<'_>],
     num_authored: usize,
+    default_idx: usize,
     axes: &Axes,
     upem: u16,
 ) -> Result<GlobalMetrics, Error> {
     let mut builder = GlobalMetricsBuilder::new();
-    for src in resolved.iter().filter(|src| src.pool_idx < num_authored) {
+    let mut has_default = false;
+    for (idx, src) in resolved
+        .iter()
+        .enumerate()
+        .filter(|(_, src)| src.pool_idx < num_authored)
+    {
+        if axes
+            .iter()
+            .all(|axis| src.nloc.get(axis.tag).is_none_or(|v| v.to_f64() == 0.0))
+        {
+            if idx != default_idx {
+                continue;
+            }
+            has_default = true;
+        }
         record_master_metrics(&mut builder, &src.nloc, src.master, upem);
+    }
+    if !has_default {
+        return Err(Error::NoDefaultMaster);
     }
     builder.build(axes)
 }

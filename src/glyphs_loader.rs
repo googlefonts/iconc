@@ -130,7 +130,7 @@ fn splice_glyphs_into_fontinfo(
     fontinfo_path: &Path,
     entries: &[GlyphEntry],
 ) -> Result<String> {
-    let (close_brace, last_sig) = find_top_level_close_brace(fontinfo).ok_or_else(|| {
+    let close_brace = find_top_level_close_brace(fontinfo).ok_or_else(|| {
         Error::Parse(format!(
             "Missing closing '}}' in {}",
             fontinfo_path.display()
@@ -141,10 +141,7 @@ fn splice_glyphs_into_fontinfo(
     let suffix = &fontinfo[close_brace..];
     let mut out = String::with_capacity(prefix.len() + suffix.len() + total_glyph_bytes + 20);
     out.push_str(prefix);
-    if !matches!(last_sig, Some((_, b';' | b'{'))) {
-        if last_sig.is_none_or(|(pos, _)| pos + 1 != prefix.len()) {
-            out.push('\n');
-        }
+    if !matches!(prefix.as_bytes().last(), Some(b';' | b'{')) {
         out.push(';');
     }
     out.push_str("\nglyphs = (\n");
@@ -159,14 +156,15 @@ fn splice_glyphs_into_fontinfo(
     Ok(out)
 }
 
-/// Finds the closing `}` of the top-level plist dictionary along with the byte offset and value of
-/// the last significant (non-whitespace, non-comment) byte before it, ignoring braces inside
-/// strings and comments.
-fn find_top_level_close_brace(src: &str) -> Option<(usize, Option<(usize, u8)>)> {
+/// Finds the byte offset of the closing `}` of the top-level plist dictionary, ignoring braces
+/// inside double-quoted strings.
+///
+/// Matches `glyphs-reader`'s ASCII plist lexer, which has no comment syntax (`//` and `/*` are
+/// not comments; `/` is valid in unquoted atoms such as URLs).
+fn find_top_level_close_brace(src: &str) -> Option<usize> {
     let bytes = src.as_bytes();
     let mut i = 0;
     let mut depth = 0usize;
-    let mut last_sig = None;
     let mut in_string = false;
     while i < bytes.len() {
         let b = bytes[i];
@@ -177,42 +175,19 @@ fn find_top_level_close_brace(src: &str) -> Option<(usize, Option<(usize, u8)>)>
             }
             if b == b'"' {
                 in_string = false;
-                last_sig = Some((i, b'"'));
             }
             i += 1;
             continue;
         }
-        if b == b'/' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'/' {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if bytes[i + 1] == b'*' {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-                continue;
-            }
-        }
         match b {
             b'"' => in_string = true,
-            b'{' => {
-                depth += 1;
-                last_sig = Some((i, b'{'));
-            }
+            b'{' => depth += 1,
             b'}' => {
                 if depth == 1 {
-                    return Some((i, last_sig));
+                    return Some(i);
                 }
                 depth = depth.saturating_sub(1);
-                last_sig = Some((i, b'}'));
             }
-            b if !b.is_ascii_whitespace() => last_sig = Some((i, b)),
             _ => {}
         }
         i += 1;
@@ -220,12 +195,17 @@ fn find_top_level_close_brace(src: &str) -> Option<(usize, Option<(usize, u8)>)>
     None
 }
 
+/// Matches `glyphs-reader`'s `is_alnum` character class for unquoted ASCII plist atoms.
+fn is_plist_atom_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'/' | b':' | b'.' | b'-')
+}
+
 fn extract_glyphname(raw: &str) -> Option<Cow<'_, str>> {
-    // Fast zero-copy path for standard multi-line `.glyph` files without escape sequences,
-    // tracking top-level brace depth so nested dictionaries cannot shadow top-level `glyphname`.
+    // Fast zero-copy path for standard single-statement multi-line `.glyph` files without escape
+    // sequences, tracking top-level brace depth so nested dictionaries cannot shadow top-level
+    // `glyphname`.
     let mut depth = 0usize;
     let mut in_string = false;
-    let mut fast = None;
     for line in raw.lines() {
         let trimmed = line.trim();
         if depth == 1
@@ -236,18 +216,17 @@ fn extract_glyphname(raw: &str) -> Option<Cow<'_, str>> {
                 .and_then(|s| s.trim().strip_suffix(';'))
                 .map(str::trim)
         {
-            let unquoted = val.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
-            let matched = match unquoted {
-                Some(s) if !s.contains('\\') && !s.contains('"') => Some(Cow::Borrowed(s)),
-                None if !val.contains('"') && !val.contains('\\') && !val.is_empty() => {
+            let matched = match val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                Some(s) if !s.contains(['\\', '"']) => Some(Cow::Borrowed(s)),
+                None if !val.is_empty() && val.bytes().all(is_plist_atom_byte) => {
                     Some(Cow::Borrowed(val))
                 }
                 _ => None,
             };
             if matched.is_some() {
-                fast = matched;
-                break;
+                return matched;
             }
+            break;
         }
         let bytes = trimmed.as_bytes();
         let mut i = 0;
@@ -255,7 +234,6 @@ fn extract_glyphname(raw: &str) -> Option<Cow<'_, str>> {
             match bytes[i] {
                 b'\\' if in_string => i += 1,
                 b'"' => in_string = !in_string,
-                b'/' if !in_string && bytes.get(i + 1) == Some(&b'/') => break,
                 b'{' if !in_string => depth += 1,
                 b'}' if !in_string => depth = depth.saturating_sub(1),
                 _ => {}
@@ -263,10 +241,8 @@ fn extract_glyphname(raw: &str) -> Option<Cow<'_, str>> {
             i += 1;
         }
     }
-    if fast.is_some() {
-        return fast;
-    }
-    // Fallback to full plist parsing for single-line dicts, quoted keys, and escape sequences.
+    // Fallback to full plist parsing for single-line dicts, multi-statement lines, quoted keys,
+    // and escape sequences.
     Plist::parse(raw)
         .ok()
         .and_then(|plist| plist.get("glyphname")?.as_str().map(str::to_owned))
@@ -306,17 +282,57 @@ mod tests {
         let nested =
             extract_glyphname("{\nuserData = {\nglyphname = shadow;\n};\nglyphname = real;\n}");
         assert_eq!(nested.as_deref(), Some("real"));
+
+        let multi_stmt = extract_glyphname("{\nglyphname = home; note = foo;\n}");
+        assert_eq!(multi_stmt.as_deref(), Some("home"));
+
+        let multi_stmt_quoted = extract_glyphname("{\nglyphname = \"home\"; note = \"foo\";\n}");
+        assert_eq!(multi_stmt_quoted.as_deref(), Some("home"));
+
+        let multi_stmt_override = extract_glyphname("{\nglyphname = first; glyphname = second;\n}");
+        assert_eq!(multi_stmt_override.as_deref(), Some("second"));
+
+        let quoted_semicolon = extract_glyphname("{\nglyphname = \"a;b\";\n}");
+        assert_eq!(quoted_semicolon.as_deref(), Some("a;b"));
+        assert!(matches!(quoted_semicolon, Some(Cow::Borrowed(_))));
+
+        let unquoted_url_before_nested = extract_glyphname(
+            "{\nurl = https://example.com; userData = {\nglyphname = shadow;\n};\nglyphname = real;\n}",
+        );
+        assert_eq!(unquoted_url_before_nested.as_deref(), Some("real"));
     }
 
     #[test]
-    fn test_splice_comment_ending_in_same_byte_does_not_swallow_semicolon() {
-        let plist = "{\nfamilyName = Demo // hello\n}\n";
-        let spliced =
-            splice_glyphs_into_fontinfo(plist, Path::new("fontinfo.plist"), &[]).expect("splice");
-        assert!(
-            spliced.contains("// hello\n;\nglyphs = ("),
-            "semicolon swallowed by comment:\n{spliced}"
-        );
+    fn test_splice_unquoted_url_and_no_comment_skipping() {
+        let entries = [GlyphEntry {
+            rank: 0,
+            tiebreak_name: None,
+            text: "{\nglyphname = home;\nlayers = ({ layerId = m01; width = 1000; });\n}\n"
+                .to_owned(),
+        }];
+        let newline_close = "{\n.formatVersion = 3;\nfamilyName = Demo;\nfontMaster = ({ id = m01; });\nunitsPerEm = 1000;\ndesignerURL = https://example.com;\n}\n";
+        let same_line_close = "{ .formatVersion = 3; familyName = Demo; fontMaster = ({ id = m01; }); unitsPerEm = 1000; designerURL = https://example.com; }";
+        for plist in [newline_close, same_line_close] {
+            let spliced = splice_glyphs_into_fontinfo(plist, Path::new("fontinfo.plist"), &entries)
+                .expect("splice");
+            let font = Font::load_from_string(&spliced).expect("valid glyphs font");
+            assert_eq!(
+                font.all_names.get("designerURL").map(Vec::as_slice),
+                Some([("dflt".to_owned(), "https://example.com".to_owned())].as_slice()),
+            );
+            assert_eq!(font.glyph_order.len(), 1);
+            assert_eq!(font.glyph_order[0].as_str(), "home");
+        }
+
+        // `//` and `/*` are not comments in `glyphs-reader`'s lexer.
+        let with_slashes = "{\n.formatVersion = 3;\nfamilyName = Demo // hello\n}\n";
+        let spliced_slashes =
+            splice_glyphs_into_fontinfo(with_slashes, Path::new("fontinfo.plist"), &[])
+                .expect("splice");
+        assert!(Font::load_from_string(&spliced_slashes).is_err());
+
+        assert_eq!(find_top_level_close_brace("{ /* }"), Some(5));
+        assert_eq!(find_top_level_close_brace("{ /* }\n*/ }"), Some(5));
     }
 
     #[test]
@@ -327,19 +343,21 @@ mod tests {
         std::fs::create_dir_all(&glyphs).expect("mkdir");
         std::fs::write(
             pkg.join("fontinfo.plist"),
-            "{\nfamilyName = Demo // trailing comment\n} // outer }\n",
+            "{\n.formatVersion = 3;\nfamilyName = Demo;\nfontMaster = ({ id = m01; });\nunitsPerEm = 1000;\ndesignerURL = https://example.com;\n}\n",
         )
         .expect("fontinfo");
         std::fs::write(pkg.join("order.plist"), "(\nsecond,\nfirst,\nsecond\n)").expect("order");
-        std::fs::write(glyphs.join("first.glyph"), "{\nglyphname = first;\n}").expect("g1");
-        std::fs::write(glyphs.join("second.glyph"), "{\nglyphname = second;\n}").expect("g2");
-        std::fs::write(glyphs.join("z_extra.glyph"), "{\nglyphname = z_extra;\n}").expect("g3");
-        std::fs::write(glyphs.join("a_extra.glyph"), "{\nglyphname = a_extra;\n}").expect("g4");
+        let glyph = |name: &str| {
+            format!("{{\nglyphname = {name};\nlayers = ({{ layerId = m01; width = 1000; }});\n}}")
+        };
+        std::fs::write(glyphs.join("first.glyph"), glyph("first")).expect("g1");
+        std::fs::write(glyphs.join("second.glyph"), glyph("second")).expect("g2");
+        std::fs::write(glyphs.join("z_extra.glyph"), glyph("z_extra")).expect("g3");
+        std::fs::write(glyphs.join("a_extra.glyph"), glyph("a_extra")).expect("g4");
 
         let plist = assemble_glyphspackage_plist(&pkg, &StdFileProvider).expect("assemble");
-        let pos = |needle: &str| plist.find(needle).expect(needle);
-        assert!(pos("glyphname = second;") < pos("glyphname = first;"));
-        assert!(pos("glyphname = first;") < pos("glyphname = a_extra;"));
-        assert!(pos("glyphname = a_extra;") < pos("glyphname = z_extra;"));
+        let font = Font::load_from_string(&plist).expect("valid glyphs font");
+        let order: Vec<&str> = font.glyph_order.iter().map(|s| s.as_str()).collect();
+        assert_eq!(order, ["second", "first", "a_extra", "z_extra"]);
     }
 }

@@ -7,6 +7,7 @@ pub(crate) use projection::{project_glyphs, resolve_target_projection};
 use crate::error::{Error, Result};
 use crate::features::{LigatureConfig, VariationRuleConfig};
 use crate::fileio::FileProvider;
+use crate::postprocess::normalize_for_postscript;
 use crate::space::{AxisConfig, AxisMappingConfig};
 use indexmap::IndexMap;
 use serde::Deserialize;
@@ -186,15 +187,20 @@ impl SourceConfig {
                     "Target '{id}' cannot clone_of '{base_id}', which is itself a clone"
                 )));
             }
-            if target
+            let family_name = target
                 .family_name
                 .as_deref()
                 .map(str::trim)
-                .unwrap_or_default()
-                .is_empty()
-            {
+                .unwrap_or_default();
+            if family_name.is_empty() {
                 return Err(Error::InvalidConfig(format!(
                     "Clone target '{id}' must specify a non-empty 'family_name'"
+                )));
+            }
+            if normalize_for_postscript(family_name).is_empty() {
+                return Err(Error::InvalidConfig(format!(
+                    "Clone target '{id}' family_name '{family_name}' must contain at least one \
+                     valid PostScript name character"
                 )));
             }
             if target.has_non_clone_overrides() {
@@ -215,16 +221,16 @@ impl SourceConfig {
 }
 
 /// Validates that a manifest output path is relative, non-empty, contains only normal path
-/// components (no `..`, `.`, root, trailing `/`, empty segments, or backslashes), and is valid
-/// UTF-8.
+/// components (no `..`, `.`, root, trailing `/`, empty or whitespace-only segments, backslashes,
+/// or NUL bytes), and is valid UTF-8.
 fn validate_relative_output_path(raw: &Path) -> Result<&Path> {
     let valid = raw.to_str().is_some_and(|s| {
         !s.trim().is_empty()
-            && !s.contains('\\')
+            && !s.contains(['\\', '\0'])
             && !s.starts_with('/')
             && !s.ends_with('/')
             && s.split('/')
-                .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+                .all(|seg| !seg.trim().is_empty() && seg != "." && seg != "..")
     }) && !raw.is_absolute()
         && raw.components().all(|c| matches!(c, Component::Normal(_)))
         && raw.file_name().and_then(|n| n.to_str()).is_some();
@@ -291,6 +297,12 @@ mod tests {
         assert!(validate_relative_output_path(Path::new("a/b.ttf/.")).is_err());
         assert!(validate_relative_output_path(Path::new("a/b.ttf/")).is_err());
         assert!(validate_relative_output_path(Path::new("a//b.ttf")).is_err());
+        assert!(validate_relative_output_path(Path::new("a/ /b.ttf")).is_err());
+        assert!(validate_relative_output_path(Path::new("a/\t/b.ttf")).is_err());
+        assert!(validate_relative_output_path(Path::new(" /b.ttf")).is_err());
+        assert!(validate_relative_output_path(Path::new("a/   ")).is_err());
+        assert!(validate_relative_output_path(Path::new("a/\0b.ttf")).is_err());
+        assert!(validate_relative_output_path(Path::new("a/b.ttf\0")).is_err());
 
         assert_eq!(normalize_path(Path::new(".")), PathBuf::from("."));
         assert_eq!(normalize_path(Path::new("a/..")), PathBuf::from("."));
@@ -329,6 +341,14 @@ mod tests {
             (
                 "clone_empty_preset.json",
                 r#"{"source":"a.glyphs","targets":{"a":{"output":"OUT/A.ttf"},"b":{"clone_of":"a","family_name":"B","preset":"","output":"OUT/B.ttf"}}}"#,
+            ),
+            (
+                "clone_empty_ps_delims.json",
+                r#"{"source":"a.glyphs","targets":{"a":{"output":"OUT/A.ttf"},"b":{"clone_of":"a","family_name":" () ","output":"OUT/B.ttf"}}}"#,
+            ),
+            (
+                "clone_empty_ps_non_ascii.json",
+                r#"{"source":"a.glyphs","targets":{"a":{"output":"OUT/A.ttf"},"b":{"clone_of":"a","family_name":"日本語","output":"OUT/B.ttf"}}}"#,
             ),
         ];
         for (name, body) in cases {

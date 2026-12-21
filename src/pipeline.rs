@@ -1,6 +1,8 @@
 //! Pure in-memory multi-target variable icon font compiler pipeline.
 
-use crate::compiler::BuiltFont;
+use crate::compiler::{
+    BuiltFont, collect_prefixed_digit_exports, merge_target_aliases, resolve_target_codepoints,
+};
 use crate::error::{Error, Result};
 use crate::features::{
     AutoVariationRule, LigatureConfig, generate_ligatures_fea, generate_variation_rules,
@@ -8,11 +10,13 @@ use crate::features::{
 use crate::ir_source::{
     FontSourceBuildArgs, InMemoryFontSource, InMemoryGlyphSpec, MasterGlyphPool,
 };
+use crate::nam::CodepointMap;
 use crate::postprocess::finalize_font_and_clones;
-use crate::remove_axis::{collect_dropped_axis_orphans, remove_axis_in_memory};
+use crate::remove_axis::{collect_dropped_axis_orphans, remove_axes_in_memory};
 use crate::space::{
-    FontSpace, SpaceRule, parse_conditions, parse_tag, populate_space_from_source, to_ir_axes,
-    validate_rule_axes, validate_surviving_rule_axes,
+    AxisConfig, FontSpace, SpaceRule, clamp_conditions_to_axes, filter_off_point_axis_masters,
+    parse_conditions, parse_tag, populate_space_from_source, to_ir_axes, validate_rule_axes,
+    validate_surviving_rule_axes,
 };
 use crate::synth::{
     SynthScratch, build_synth_variation_plan, execute_schedule_for_masters,
@@ -49,6 +53,10 @@ pub(crate) struct FontTargetSpec {
     pub emit_base: bool,
     pub drop_axes: Vec<String>,
     pub glyphs: Vec<InMemoryGlyphSpec>,
+    /// When `true`, alias codepoint merging is deferred until after `drop_axes` orphan pruning so
+    /// aliases neither keep unencoded dropped-rule RHS glyphs alive nor get removed when targeting
+    /// pruned orphans.
+    pub defer_alias_merge: bool,
     pub excluded_glyphs: HashSet<String>,
     pub exclude_regex: Option<RegexSet>,
     pub family_name: Option<String>,
@@ -61,8 +69,19 @@ pub(crate) struct BuildPlan {
     pub space: FontSpace,
     pub parallel_fonts: usize,
     pub ligatures: Option<LigatureConfig>,
+    pub raw_codepoints: Option<Arc<CodepointMap>>,
     pub auto_rules: Vec<AutoVariationRule>,
     pub targets: Vec<FontTargetSpec>,
+}
+
+struct TargetPrepContext<'a> {
+    source: &'a Font,
+    base_space: &'a FontSpace,
+    ligatures: Option<&'a LigatureConfig>,
+    raw_codepoints: Option<&'a CodepointMap>,
+    auto_rules: &'a [AutoVariationRule],
+    master_order: &'a [usize],
+    loaded: &'a LoadedMasterPool,
 }
 
 struct ProcessedGlyph {
@@ -114,6 +133,7 @@ where
         mut space,
         parallel_fonts,
         ligatures,
+        raw_codepoints,
         auto_rules,
         targets,
     } = plan;
@@ -162,19 +182,18 @@ where
     );
 
     let t_prep = Instant::now();
+    let prep_ctx = TargetPrepContext {
+        source,
+        base_space: &space,
+        ligatures: ligatures.as_ref(),
+        raw_codepoints: raw_codepoints.as_deref(),
+        auto_rules: &auto_rules,
+        master_order: &master_order,
+        loaded: &loaded,
+    };
     let jobs: Vec<CompiledJob> = targets
         .into_par_iter()
-        .map(|target| {
-            prepare_target_job(
-                target,
-                source,
-                &space,
-                ligatures.as_ref(),
-                &auto_rules,
-                &master_order,
-                &loaded,
-            )
-        })
+        .map(|target| prepare_target_job(target, &prep_ctx))
         .collect::<Result<_>>()?;
     log_step(
         &t_total,
@@ -185,6 +204,7 @@ where
             t_prep.elapsed().as_secs_f64(),
         ),
     );
+    drop(raw_codepoints);
     drop(loaded);
 
     execute_jobs_streaming(parallel_fonts, jobs, &t_total, on_font)
@@ -276,31 +296,125 @@ fn load_and_synthesize_master_pool(
     })
 }
 
-fn prepare_target_job(
-    target: FontTargetSpec,
-    source: &Font,
-    base_space: &FontSpace,
-    ligatures: Option<&LigatureConfig>,
-    auto_rules: &[AutoVariationRule],
-    master_order: &[usize],
-    loaded: &LoadedMasterPool,
-) -> Result<CompiledJob> {
+fn prepare_target_job(target: FontTargetSpec, ctx: &TargetPrepContext<'_>) -> Result<CompiledJob> {
     let FontTargetSpec {
         label,
         output_path,
         emit_base,
         drop_axes: raw_drop_axes,
         mut glyphs,
+        defer_alias_merge,
         excluded_glyphs,
         exclude_regex,
         family_name,
         clones,
     } = target;
 
-    let mut target_space = base_space.clone();
+    let mut target_space = ctx.base_space.clone();
     let drop_axes = resolve_drop_axes(&raw_drop_axes)?;
     let is_full_axis = drop_axes.is_empty();
 
+    resolve_target_rules(&mut target_space, ctx.auto_rules, &glyphs, &drop_axes)?;
+
+    filter_off_point_axis_masters(&mut target_space, &drop_axes)?;
+
+    if !drop_axes.is_empty() {
+        let encoded: HashSet<&str> = glyphs
+            .iter()
+            .filter(|s| !s.codepoints.is_empty())
+            .map(|s| s.glyph_name.as_str())
+            .collect();
+        let orphans = collect_dropped_axis_orphans(&target_space, &drop_axes, &encoded);
+        remove_axes_in_memory(&mut target_space, &drop_axes)?;
+        if !orphans.is_empty() {
+            for spec in glyphs
+                .iter_mut()
+                .filter(|s| orphans.contains(s.glyph_name.as_str()))
+            {
+                spec.export = false;
+            }
+        }
+    }
+
+    let features_fea = match ctx.ligatures {
+        Some(cfg) => {
+            let excluded: HashSet<&str> = excluded_glyphs.iter().map(String::as_str).collect();
+            if defer_alias_merge
+                && !cfg.aliases.is_empty()
+                && let Some(base) = ctx.raw_codepoints
+            {
+                let (merged, removed) = merge_target_aliases(
+                    base,
+                    cfg,
+                    &excluded,
+                    exclude_regex.as_ref(),
+                    glyphs
+                        .iter()
+                        .filter(|g| g.export)
+                        .map(|g| g.glyph_name.as_str()),
+                );
+                if !removed.is_empty() {
+                    let prefixed_exports = collect_prefixed_digit_exports(
+                        glyphs
+                            .iter()
+                            .filter(|g| g.export)
+                            .map(|g| g.glyph_name.as_str()),
+                    );
+                    for spec in glyphs.iter_mut().filter(|g| g.export) {
+                        let source_name = ctx.source.glyph_order[spec.orig_glyph_idx].as_str();
+                        spec.codepoints = resolve_target_codepoints(
+                            spec.glyph_name.as_str(),
+                            source_name,
+                            ctx.source,
+                            Some(base),
+                            Some(&merged),
+                            Some(&removed),
+                            |prefixed| prefixed_exports.contains(prefixed),
+                        );
+                    }
+                }
+            }
+            let exported: Vec<&str> = glyphs
+                .iter()
+                .filter(|g| g.export)
+                .map(|g| g.glyph_name.as_str())
+                .collect();
+            generate_ligatures_fea(&exported, cfg, &excluded, exclude_regex.as_ref())
+        }
+        None => String::new(),
+    };
+
+    validate_surviving_rule_axes(&target_space.rules, &target_space.axes)?;
+
+    let ir_source = InMemoryFontSource::try_new(FontSourceBuildArgs {
+        source: ctx.source,
+        diag_path: &output_path,
+        family_name_override: family_name.as_deref(),
+        space: &target_space,
+        master_order: ctx.master_order,
+        total_masters: ctx.loaded.total_masters,
+        glyph_pool: Arc::clone(&ctx.loaded.glyph_pool),
+        glyph_specs: glyphs,
+        fea_content: features_fea,
+    })?;
+
+    Ok(CompiledJob {
+        label,
+        output_path,
+        emit_base,
+        add_nonhinting_prep: !crate::ir_source::metadata::has_effective_gasp(ctx.source),
+        is_full_axis,
+        ir_source,
+        clones,
+    })
+}
+
+fn resolve_target_rules(
+    target_space: &mut FontSpace,
+    auto_rules: &[AutoVariationRule],
+    glyphs: &[InMemoryGlyphSpec],
+    drop_axes: &[Tag],
+) -> Result<()> {
     if !target_space.rules.is_empty() {
         let exported: HashSet<&str> = glyphs
             .iter()
@@ -315,9 +429,26 @@ fn prepare_target_job(
         target_space
             .rules
             .retain(|rule| !rule.substitutions.is_empty());
+        clamp_space_rules(&mut target_space.rules, &target_space.axes)?;
     }
 
     if !auto_rules.is_empty() {
+        let mut surviving_auto = Vec::with_capacity(auto_rules.len());
+        let mut dropped_auto = Vec::new();
+        for rule in auto_rules {
+            let parsed = parse_conditions(&rule.conditions)?;
+            let Some(clamped) = clamp_conditions_to_axes(&parsed, &target_space.axes)? else {
+                continue;
+            };
+            if !drop_axes.is_empty() && clamped.iter().any(|(tag, _, _)| drop_axes.contains(tag)) {
+                dropped_auto.push(rule.clone());
+            } else {
+                surviving_auto.push(rule.clone());
+            }
+        }
+        if surviving_auto.is_empty() && dropped_auto.is_empty() {
+            return Ok(());
+        }
         let active_manual_bases: HashSet<&str> = target_space
             .rules
             .iter()
@@ -333,89 +464,51 @@ fn prepare_target_job(
             .filter(|s| s.export)
             .map(|s| s.glyph_name.as_str())
             .collect();
-        let mut combined = if drop_axes.is_empty() {
-            generate_variation_rules(&exported_names, auto_rules, &active_manual_bases)?
-        } else {
-            let (dropped_auto, surviving_auto): (Vec<_>, Vec<_>) =
-                auto_rules.iter().cloned().partition(|rule| {
-                    rule.conditions
-                        .keys()
-                        .any(|tag| parse_tag(tag).ok().is_some_and(|t| drop_axes.contains(&t)))
-                });
-            let mut rules =
-                generate_variation_rules(&exported_names, &surviving_auto, &active_manual_bases)?;
+        let mut combined =
+            generate_variation_rules(&exported_names, &surviving_auto, &active_manual_bases)?;
+        if !dropped_auto.is_empty() {
             // Run dropped-axis auto rules afterward so they cannot steal suffixes from surviving
             // rules while still supplying unencoded RHS glyphs for orphan pruning.
-            rules.extend(generate_variation_rules(
+            combined.extend(generate_variation_rules(
                 &exported_names,
                 &dropped_auto,
                 &active_manual_bases,
             )?);
-            rules
-        };
-        combined.extend(target_space.rules);
+        }
+        clamp_space_rules(&mut combined, &target_space.axes)?;
+        combined.extend(std::mem::take(&mut target_space.rules));
         target_space.rules = combined;
     }
 
-    if !drop_axes.is_empty() {
-        let encoded: HashSet<&str> = glyphs
-            .iter()
-            .filter(|s| !s.codepoints.is_empty())
-            .map(|s| s.glyph_name.as_str())
-            .collect();
-        let orphans = collect_dropped_axis_orphans(&target_space, &drop_axes, &encoded);
-        for &axis_tag in &drop_axes {
-            remove_axis_in_memory(&mut target_space, axis_tag)?;
-        }
-        if !orphans.is_empty() {
-            for spec in glyphs
-                .iter_mut()
-                .filter(|s| orphans.contains(s.glyph_name.as_str()))
-            {
-                spec.export = false;
-            }
+    Ok(())
+}
+
+fn clamp_space_rules(rules: &mut Vec<SpaceRule>, axes: &[AxisConfig]) -> Result<()> {
+    let mut kept = Vec::with_capacity(rules.len());
+    for mut rule in std::mem::take(rules) {
+        if let Some(conditions) = clamp_conditions_to_axes(&rule.conditions, axes)? {
+            rule.conditions = conditions;
+            kept.push(rule);
         }
     }
-
-    let features_fea = ligatures
-        .map(|cfg| {
-            let exported: Vec<&str> = glyphs
-                .iter()
-                .filter(|g| g.export)
-                .map(|g| g.glyph_name.as_str())
-                .collect();
-            let excluded: HashSet<&str> = excluded_glyphs.iter().map(String::as_str).collect();
-            generate_ligatures_fea(&exported, cfg, &excluded, exclude_regex.as_ref())
-        })
-        .unwrap_or_default();
-
-    validate_surviving_rule_axes(&target_space.rules, &target_space.axes)?;
-
-    let ir_source = InMemoryFontSource::try_new(FontSourceBuildArgs {
-        source,
-        diag_path: &output_path,
-        family_name_override: family_name.as_deref(),
-        space: &target_space,
-        master_order,
-        total_masters: loaded.total_masters,
-        glyph_pool: Arc::clone(&loaded.glyph_pool),
-        glyph_specs: glyphs,
-        fea_content: features_fea,
-    })?;
-
-    Ok(CompiledJob {
-        label,
-        output_path,
-        emit_base,
-        add_nonhinting_prep: !crate::ir_source::metadata::has_effective_gasp(source),
-        is_full_axis,
-        ir_source,
-        clones,
-    })
+    *rules = kept;
+    Ok(())
 }
 
 fn resolve_drop_axes(raw_axes: &[String]) -> Result<Vec<Tag>> {
-    raw_axes.iter().map(|s| parse_tag(s.trim())).collect()
+    let mut seen: HashSet<Tag> = HashSet::with_capacity(raw_axes.len());
+    raw_axes
+        .iter()
+        .map(|s| {
+            let tag = parse_tag(s)?;
+            if !seen.insert(tag) {
+                return Err(Error::InvalidConfig(format!(
+                    "Duplicate axis tag '{s}' in 'drop_axes'"
+                )));
+            }
+            Ok(tag)
+        })
+        .collect()
 }
 
 fn execute_jobs_streaming<F>(
@@ -556,4 +649,161 @@ fn run_single_job(job: CompiledJob, t_total: &Instant) -> Result<Vec<BuiltFont>>
 fn log_step(t_total: &Instant, tag: &str, message: &str) {
     let secs = t_total.elapsed().as_secs_f64();
     log::info!("[{secs:6.2}s] [{tag}] {message}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_drop_axes_rejects_whitespace_and_duplicates() {
+        assert_eq!(
+            resolve_drop_axes(&["FILL".to_owned(), "ab".to_owned()]).unwrap(),
+            vec![Tag::new(b"FILL"), Tag::new(b"ab  ")]
+        );
+        assert_eq!(
+            resolve_drop_axes(&["ab  ".to_owned()]).unwrap(),
+            vec![Tag::new(b"ab  ")]
+        );
+        for bad in [
+            [" FILL"].as_slice(),
+            ["FILL "].as_slice(),
+            [""].as_slice(),
+            ["   "].as_slice(),
+        ] {
+            let input: Vec<String> = bad.iter().map(|&s| s.to_owned()).collect();
+            assert!(resolve_drop_axes(&input).is_err(), "expected err: {bad:?}");
+        }
+        for dup in [["FILL", "FILL"], ["ab", "ab  "], ["ab  ", "ab"]] {
+            let input: Vec<String> = dup.iter().map(|&s| s.to_owned()).collect();
+            let err = resolve_drop_axes(&input).expect_err("expected duplicate err");
+            assert!(
+                err.to_string().contains("Duplicate axis tag"),
+                "got {err} for {dup:?}"
+            );
+        }
+    }
+
+    fn glyph_spec(name: &str, idx: usize, cp: Option<u32>) -> InMemoryGlyphSpec {
+        InMemoryGlyphSpec {
+            codepoints: cp.into_iter().collect(),
+            glyph_name: fontdrasil::types::GlyphName::from(name),
+            orig_glyph_idx: idx,
+            export: true,
+        }
+    }
+
+    fn fill_wght_space() -> FontSpace {
+        FontSpace {
+            axes: vec![
+                AxisConfig {
+                    tag: "FILL".into(),
+                    name: "Fill".into(),
+                    min: 0.0,
+                    default: 0.0,
+                    max: 1.0,
+                    map: vec![[0.0, 0.0], [1.0, 100.0]],
+                    stat: Vec::new(),
+                },
+                AxisConfig {
+                    tag: "wght".into(),
+                    name: "Weight".into(),
+                    min: 400.0,
+                    default: 400.0,
+                    max: 700.0,
+                    map: vec![[400.0, 80.0], [700.0, 126.0]],
+                    stat: Vec::new(),
+                },
+            ],
+            ..FontSpace::default()
+        }
+    }
+
+    #[test]
+    fn test_resolve_target_rules_drops_out_of_range_before_auto_and_orphans() {
+        use fontdrasil::types::GlyphName;
+        use indexmap::IndexMap;
+
+        let fill = Tag::new(b"FILL");
+        let wght = Tag::new(b"wght");
+        let glyphs = vec![
+            glyph_spec("home", 0, Some(0xE88A)),
+            glyph_spec("home.fill", 1, None),
+            glyph_spec("home.bold", 2, None),
+        ];
+
+        // 1. Wholly out-of-range manual rule does not block auto rules; earlier wholly
+        //    out-of-range auto rule does not claim `.bold` from a later in-range auto rule;
+        //    surviving auto rule conditions are clamped to axis design range.
+        let mut space = fill_wght_space();
+        space.rules = vec![SpaceRule {
+            conditions: vec![(fill, Some(150.0), Some(200.0))],
+            substitutions: vec![(GlyphName::from("home"), GlyphName::from("home.fill"))],
+        }];
+        let auto_rules = vec![
+            AutoVariationRule {
+                conditions: IndexMap::from([("wght".to_owned(), [Some(999.0), Some(1000.0)])]),
+                substitutions: IndexMap::from([("bold".to_owned(), None)]),
+            },
+            AutoVariationRule {
+                conditions: IndexMap::from([("wght".to_owned(), [Some(100.0), Some(500.0)])]),
+                substitutions: IndexMap::from([("bold".to_owned(), None)]),
+            },
+        ];
+        resolve_target_rules(&mut space, &auto_rules, &glyphs, &[]).unwrap();
+        assert_eq!(space.rules.len(), 1);
+        assert_eq!(
+            space.rules[0].conditions,
+            vec![(wght, Some(100.0), Some(126.0))]
+        );
+        assert_eq!(
+            space.rules[0].substitutions,
+            vec![(GlyphName::from("home"), GlyphName::from("home.bold"))]
+        );
+
+        // 2. Wholly out-of-range surviving-axis rule does not shield dropped-axis orphans.
+        let mut orphan_space = fill_wght_space();
+        orphan_space.rules = vec![
+            SpaceRule {
+                conditions: vec![(fill, Some(99.0), None)],
+                substitutions: vec![(GlyphName::from("home"), GlyphName::from("home.fill"))],
+            },
+            SpaceRule {
+                conditions: vec![(wght, Some(999.0), None)],
+                substitutions: vec![(GlyphName::from("home"), GlyphName::from("home.fill"))],
+            },
+        ];
+        resolve_target_rules(&mut orphan_space, &[], &glyphs, &[fill]).unwrap();
+        let encoded = HashSet::from(["home"]);
+        assert_eq!(
+            collect_dropped_axis_orphans(&orphan_space, &[fill], &encoded),
+            HashSet::from(["home.fill".to_owned()])
+        );
+
+        // 3. Wholly out-of-range rule combining a point axis is dropped before validation.
+        let mut point_space = fill_wght_space();
+        point_space.axes[0].max = 0.0;
+        point_space.axes[0].map = vec![[0.0, 0.0]];
+        point_space.rules = vec![SpaceRule {
+            conditions: vec![
+                (fill, Some(0.0), Some(0.0)),
+                (wght, Some(999.0), Some(1000.0)),
+            ],
+            substitutions: vec![(GlyphName::from("home"), GlyphName::from("home.fill"))],
+        }];
+        resolve_target_rules(&mut point_space, &[], &glyphs, &[]).unwrap();
+        assert!(point_space.rules.is_empty());
+        assert!(validate_surviving_rule_axes(&point_space.rules, &point_space.axes).is_ok());
+
+        // 4. Unknown axis error in auto rule is preserved even when another condition is empty.
+        let mut bad_space = fill_wght_space();
+        let bad_auto = vec![AutoVariationRule {
+            conditions: IndexMap::from([
+                ("wght".to_owned(), [Some(999.0), Some(1000.0)]),
+                ("NOPE".to_owned(), [Some(0.0), Some(1.0)]),
+            ]),
+            substitutions: IndexMap::from([("bold".to_owned(), None)]),
+        }];
+        assert!(resolve_target_rules(&mut bad_space, &bad_auto, &glyphs, &[]).is_err());
+    }
 }

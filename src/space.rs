@@ -1,7 +1,8 @@
 //! Tag-keyed variable axis space model and `fontdrasil`/`fontir` conversion helpers.
 
 use crate::error::{Error, Result};
-use font_types::Tag;
+use crate::synth::LOCATION_EPSILON;
+use font_types::{Fixed, Tag};
 use fontdrasil::coords::{CoordConverter, DesignCoord, DesignLocation, UserCoord};
 use fontdrasil::types::{Axes, Axis as IrAxis, GlyphName};
 use fontir::error::Error as IrError;
@@ -197,14 +198,34 @@ pub(crate) fn validate_surviving_rule_axes(rules: &[SpaceRule], axes: &[AxisConf
     Ok(())
 }
 
-/// Validates axis range (`min <= default <= max`), finiteness, and optional piecewise `map`
-/// bounds (`min <= u <= max`), required endpoints, duplicate-key consistency, and monotonicity.
+/// Validates axis tag, non-empty display name, range (`min <= default <= max` within OpenType
+/// [`Fixed`] bounds), finiteness, optional `STAT` labels (non-empty names, `linked != value`),
+/// and optional piecewise `map` bounds (`min <= u <= max`), required endpoints, duplicate-key
+/// consistency, monotonicity, and non-flat endpoint separation from `default`.
 pub(crate) fn validate_axis_config(axis: &AxisConfig) -> Result<()> {
     parse_tag(&axis.tag)?;
+    if axis.name.trim().is_empty() {
+        return Err(Error::InvalidConfig(format!(
+            "Axis '{}' name must not be empty",
+            axis.tag
+        )));
+    }
     if !axis.min.is_finite() || !axis.default.is_finite() || !axis.max.is_finite() {
         return Err(Error::InvalidConfig(format!(
             "Axis '{}' min/default/max must be finite numbers",
             axis.tag
+        )));
+    }
+    let fixed_range = Fixed::MIN.to_f64()..=Fixed::MAX.to_f64();
+    if !fixed_range.contains(&axis.min)
+        || !fixed_range.contains(&axis.default)
+        || !fixed_range.contains(&axis.max)
+    {
+        return Err(Error::InvalidConfig(format!(
+            "Axis '{}' min/default/max must fit within OpenType Fixed range [{}, {}]",
+            axis.tag,
+            fixed_range.start(),
+            fixed_range.end()
         )));
     }
     if !(axis.min <= axis.default && axis.default <= axis.max) {
@@ -212,6 +233,22 @@ pub(crate) fn validate_axis_config(axis: &AxisConfig) -> Result<()> {
             "Axis '{}' must satisfy min ({}) <= default ({}) <= max ({})",
             axis.tag, axis.min, axis.default, axis.max
         )));
+    }
+    for label in &axis.stat {
+        if label.name.trim().is_empty() {
+            return Err(Error::InvalidConfig(format!(
+                "Axis '{}' STAT label name must not be empty",
+                axis.tag
+            )));
+        }
+        if let Some(linked) = label.linked
+            && linked == label.value
+        {
+            return Err(Error::InvalidConfig(format!(
+                "Axis '{}' STAT label '{}' linked value ({linked}) must differ from value ({})",
+                axis.tag, label.name, label.value
+            )));
+        }
     }
     if axis.map.is_empty() {
         return Ok(());
@@ -259,6 +296,24 @@ pub(crate) fn validate_axis_config(axis: &AxisConfig) -> Result<()> {
             "Axis '{}' map design coordinates must be monotonic",
             axis.tag
         )));
+    }
+    if let (Some(&(_, design_min)), Some(&(_, design_default)), Some(&(_, design_max))) = (
+        pairs.first(),
+        pairs.iter().find(|&&(u, _)| u == axis.default),
+        pairs.last(),
+    ) {
+        if axis.min < axis.default && design_min == design_default {
+            return Err(Error::InvalidConfig(format!(
+                "Axis '{}' map must assign distinct design coordinates to min ({}) and default ({})",
+                axis.tag, axis.min, axis.default
+            )));
+        }
+        if axis.default < axis.max && design_max == design_default {
+            return Err(Error::InvalidConfig(format!(
+                "Axis '{}' map must assign distinct design coordinates to default ({}) and max ({})",
+                axis.tag, axis.default, axis.max
+            )));
+        }
     }
     Ok(())
 }
@@ -318,38 +373,114 @@ pub(crate) fn to_ir_axes(axes: &[AxisConfig]) -> std::result::Result<Axes, IrErr
 
 /// Maps `axis.default` from user space to design space via [`to_ir_axis`].
 pub(crate) fn axis_default_design_coord(axis: &AxisConfig) -> Result<f64> {
-    validate_axis_config(axis)?;
-    let ir_axis = to_ir_axis(axis)
-        .map_err(|e| Error::InvalidConfig(format!("invalid axis '{}': {e}", axis.tag)))?;
+    let ir_axis = validated_ir_axis(axis)?;
     Ok(ir_axis.default.to_design(&ir_axis.converter).to_f64())
 }
 
-/// Converts [`SpaceRule`]s into `fontir::ir::VariableFeature` (`rclt`).
+/// Clamps explicit rule condition bounds to each axis's design-space range (preserving `None`
+/// on open-ended sides), returning `Ok(None)` if any condition becomes empty after clamping.
+///
+/// Validates that every referenced axis tag exists in `axes` before returning `Ok(None)`.
+pub(crate) fn clamp_conditions_to_axes(
+    conditions: &[AxisCondition],
+    axes: &[AxisConfig],
+) -> Result<Option<Vec<AxisCondition>>> {
+    let by_tag: HashMap<Tag, &AxisConfig> = axes
+        .iter()
+        .map(|axis| Ok((parse_tag(&axis.tag)?, axis)))
+        .collect::<Result<_>>()?;
+    let matched: Vec<(&AxisConfig, AxisCondition)> = conditions
+        .iter()
+        .map(|&cond| {
+            let axis = by_tag.get(&cond.0).copied().ok_or_else(|| {
+                Error::InvalidConfig(format!(
+                    "Rule condition references unknown axis '{}'",
+                    cond.0
+                ))
+            })?;
+            Ok((axis, cond))
+        })
+        .collect::<Result<_>>()?;
+    let mut clamped = Vec::with_capacity(matched.len());
+    let mut empty = false;
+    for (axis, (tag, min, max)) in matched {
+        let ir_axis = validated_ir_axis(axis)?;
+        match clamp_condition(tag, min, max, axis_design_range(&ir_axis)) {
+            Some(cond) if !empty => clamped.push(cond),
+            Some(_) => {}
+            None => empty = true,
+        }
+    }
+    Ok((!empty).then_some(clamped))
+}
+
+/// Drops masters in `space.sources` whose coordinate on any surviving point axis (`min == max`,
+/// excluding tags listed in `excluded_axes`) differs from that axis's default design coordinate
+/// by more than [`LOCATION_EPSILON`].
+///
+/// Leaves `space.sources` unchanged when no surviving point axis exists or if validation fails.
+pub(crate) fn filter_off_point_axis_masters(
+    space: &mut FontSpace,
+    excluded_axes: &[Tag],
+) -> Result<()> {
+    let mut point_axes: Vec<(Tag, f64)> = Vec::new();
+    for axis in &space.axes {
+        if axis.min != axis.max {
+            continue;
+        }
+        let tag = parse_tag(&axis.tag)?;
+        if excluded_axes.contains(&tag) {
+            continue;
+        }
+        point_axes.push((tag, axis_default_design_coord(axis)?));
+    }
+    if point_axes.is_empty() {
+        return Ok(());
+    }
+    space
+        .sources
+        .retain(|src| is_on_point_axes(&src.location, &point_axes));
+    Ok(())
+}
+
+/// Returns `true` when `location` lies within [`LOCATION_EPSILON`] of every `(tag, target)`
+/// point axis's default design coordinate (treating an omitted tag as on-axis).
+pub(crate) fn is_on_point_axes(location: &DesignLocation, point_axes: &[(Tag, f64)]) -> bool {
+    point_axes.iter().all(|&(tag, target)| {
+        location
+            .get(tag)
+            .is_none_or(|val| (val.to_f64() - target).abs() <= LOCATION_EPSILON)
+    })
+}
+
+/// Converts [`SpaceRule`]s into `fontir::ir::VariableFeature` (`rclt`), clamping explicit
+/// condition bounds to each axis's design range (preserving `None` for open-ended bounds) and
+/// dropping any rule whose condition becomes empty (`lo > hi`) after clamping.
 pub(crate) fn to_ir_variations(
     rules: &[SpaceRule],
     axes: &Axes,
 ) -> std::result::Result<Option<VariableFeature>, IrError> {
-    if rules.is_empty() {
+    let mut ir_rules = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let Some(cond_set) = build_condition_set(&rule.conditions, axes)? else {
+            continue;
+        };
+        let substitutions = rule
+            .substitutions
+            .iter()
+            .map(|(replace, with)| Substitution {
+                replace: replace.clone(),
+                with: with.clone(),
+            })
+            .collect();
+        ir_rules.push(IrRule {
+            conditions: vec![cond_set],
+            substitutions,
+        });
+    }
+    if ir_rules.is_empty() {
         return Ok(None);
     }
-    let ir_rules = rules
-        .iter()
-        .map(|rule| {
-            let cond_set = build_condition_set(&rule.conditions, axes)?;
-            let substitutions = rule
-                .substitutions
-                .iter()
-                .map(|(replace, with)| Substitution {
-                    replace: replace.clone(),
-                    with: with.clone(),
-                })
-                .collect();
-            Ok(IrRule {
-                conditions: vec![cond_set],
-                substitutions,
-            })
-        })
-        .collect::<std::result::Result<Vec<_>, IrError>>()?;
 
     Ok(Some(VariableFeature {
         features: vec![Tag::new(b"rclt")],
@@ -418,6 +549,11 @@ pub(crate) fn populate_space_from_source(
     Ok(master_order)
 }
 
+fn validated_ir_axis(axis: &AxisConfig) -> Result<IrAxis> {
+    validate_axis_config(axis)?;
+    to_ir_axis(axis).map_err(|e| Error::InvalidConfig(format!("invalid axis '{}': {e}", axis.tag)))
+}
+
 fn to_ir_axis(axis: &AxisConfig) -> std::result::Result<IrAxis, IrError> {
     let tag = Tag::from_str(&axis.tag).map_err(|cause| IrError::InvalidTag {
         raw_tag: axis.tag.clone(),
@@ -464,23 +600,54 @@ fn build_coord_converter(
     Ok(CoordConverter::new(examples, default_idx)?)
 }
 
+pub(crate) fn axis_design_range(axis: &IrAxis) -> (f64, f64) {
+    let d0 = axis.min.to_design(&axis.converter).to_f64();
+    let d1 = axis.max.to_design(&axis.converter).to_f64();
+    (d0.min(d1), d0.max(d1))
+}
+
+fn clamp_condition(
+    tag: Tag,
+    min: Option<f64>,
+    max: Option<f64>,
+    (axis_lo, axis_hi): (f64, f64),
+) -> Option<AxisCondition> {
+    let effective_lo = min.unwrap_or(axis_lo).max(axis_lo);
+    let effective_hi = max.unwrap_or(axis_hi).min(axis_hi);
+    if effective_lo > effective_hi {
+        return None;
+    }
+    Some((
+        tag,
+        min.map(|v| v.clamp(axis_lo, axis_hi)),
+        max.map(|v| v.clamp(axis_lo, axis_hi)),
+    ))
+}
+
 fn build_condition_set(
-    conditions: &[(Tag, Option<f64>, Option<f64>)],
+    conditions: &[AxisCondition],
     axes: &Axes,
-) -> std::result::Result<ConditionSet, IrError> {
-    conditions
-        .iter()
-        .map(|&(tag, min, max)| {
-            if !axes.contains(&tag) {
-                return Err(IrError::UnknownEntry("axis", tag.to_string()));
-            }
-            Ok(Condition {
-                axis: tag,
-                min: min.map(DesignCoord::new),
-                max: max.map(DesignCoord::new),
-            })
-        })
-        .collect()
+) -> std::result::Result<Option<ConditionSet>, IrError> {
+    let mut out = Vec::with_capacity(conditions.len());
+    let mut empty = false;
+    for &(tag, min, max) in conditions {
+        let axis = axes
+            .get(&tag)
+            .ok_or_else(|| IrError::UnknownEntry("axis", tag.to_string()))?;
+        match clamp_condition(tag, min, max, axis_design_range(axis)) {
+            Some((axis, lo, hi)) if !empty => out.push(Condition {
+                axis,
+                min: lo.map(DesignCoord::new),
+                max: hi.map(DesignCoord::new),
+            }),
+            Some(_) => {}
+            None => empty = true,
+        }
+    }
+    if empty {
+        return Ok(None);
+    }
+    Ok(Some(out.into_iter().collect()))
 }
 
 fn parse_tag_coords(raw: &IndexMap<String, f64>) -> Result<DesignLocation> {
@@ -570,18 +737,29 @@ fn resolve_source_axes(
         }
     }
 
+    let mut seen_source_tags: HashSet<Tag> = HashSet::with_capacity(source.axes.len());
     let resolved: Vec<(AxisConfig, Tag)> = source
         .axes
         .iter()
         .enumerate()
         .map(|(axis_idx, src_axis)| {
             let src_tag = parse_tag(&src_axis.tag)?;
+            if !seen_source_tags.insert(src_tag) {
+                return Err(Error::InvalidConfig(format!(
+                    "Duplicate axis tag '{}' in source font",
+                    src_axis.tag
+                )));
+            }
             let axis = match configured
                 .iter()
                 .position(|a| Tag::from_str(&a.tag).ok() == Some(src_tag))
             {
                 Some(pos) => configured.remove(pos),
-                None => infer_axis_from_masters(src_axis, &source.masters, axis_idx),
+                None => {
+                    let inferred = infer_axis_from_masters(src_axis, &source.masters, axis_idx);
+                    validate_axis_config(&inferred)?;
+                    inferred
+                }
             };
             Ok((axis, src_tag))
         })
@@ -603,7 +781,7 @@ fn infer_axis_from_masters(
 ) -> AxisConfig {
     let (min_v, max_v) = masters
         .iter()
-        .filter_map(|m| m.axes_values.get(axis_idx).map(|v| v.into_inner()))
+        .map(|m| m.axes_values.get(axis_idx).map_or(0.0, |v| v.into_inner()))
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
             (lo.min(v), hi.max(v))
         });
@@ -919,5 +1097,509 @@ unitsPerEm = 1000;
             vec![[-12.0, 12.0], [0.0, 0.0]],
         );
         assert!(validate_axis_config(&reversed).is_ok());
+
+        // Flat-min and flat-max maps are rejected; point axis and flat interior segment are valid.
+        let flat_min = sample_axis(
+            "wght",
+            "W",
+            100.0,
+            400.0,
+            700.0,
+            vec![[100.0, 50.0], [400.0, 50.0], [700.0, 100.0]],
+        );
+        assert!(validate_axis_config(&flat_min).is_err());
+
+        let flat_max = sample_axis(
+            "wght",
+            "W",
+            100.0,
+            400.0,
+            700.0,
+            vec![[100.0, 28.0], [400.0, 50.0], [700.0, 50.0]],
+        );
+        assert!(validate_axis_config(&flat_max).is_err());
+
+        let flat_two_point =
+            sample_axis("FILL", "F", 0.0, 0.0, 1.0, vec![[0.0, 50.0], [1.0, 50.0]]);
+        assert!(validate_axis_config(&flat_two_point).is_err());
+
+        let point_mapped = sample_axis("FILL", "F", 0.0, 0.0, 0.0, vec![[0.0, 50.0]]);
+        assert!(validate_axis_config(&point_mapped).is_ok());
+
+        let flat_interior = sample_axis(
+            "wght",
+            "W",
+            100.0,
+            400.0,
+            700.0,
+            vec![[100.0, 28.0], [200.0, 28.0], [400.0, 80.0], [700.0, 126.0]],
+        );
+        assert!(validate_axis_config(&flat_interior).is_ok());
+    }
+
+    #[test]
+    fn test_validate_axis_config_names_stat_and_fixed_bounds() {
+        assert!(
+            validate_axis_config(&sample_axis("wght", "", 100.0, 400.0, 700.0, vec![])).is_err()
+        );
+        assert!(
+            validate_axis_config(&sample_axis("wght", "  \t ", 100.0, 400.0, 700.0, vec![]))
+                .is_err()
+        );
+
+        let mut blank_stat = sample_axis("wght", "Weight", 100.0, 400.0, 700.0, vec![]);
+        blank_stat.stat.push(StatLabelConfig {
+            name: "   ".into(),
+            value: 400.0,
+            linked: None,
+            elidable: false,
+        });
+        assert!(validate_axis_config(&blank_stat).is_err());
+
+        let mut self_linked_stat = sample_axis("wght", "Weight", 100.0, 400.0, 700.0, vec![]);
+        self_linked_stat.stat.push(StatLabelConfig {
+            name: "Regular".into(),
+            value: 400.0,
+            linked: Some(400.0),
+            elidable: false,
+        });
+        assert!(validate_axis_config(&self_linked_stat).is_err());
+
+        let mut valid_stat = sample_axis("wght", "Weight", 100.0, 400.0, 700.0, vec![]);
+        valid_stat.stat.push(StatLabelConfig {
+            name: "Regular".into(),
+            value: 400.0,
+            linked: Some(700.0),
+            elidable: true,
+        });
+        assert!(validate_axis_config(&valid_stat).is_ok());
+
+        let fixed_edge = sample_axis(
+            "wght",
+            "Weight",
+            Fixed::MIN.to_f64(),
+            0.0,
+            Fixed::MAX.to_f64(),
+            vec![],
+        );
+        assert!(validate_axis_config(&fixed_edge).is_ok());
+        assert!(
+            validate_axis_config(&sample_axis("wght", "W", -32769.0, 0.0, 100.0, vec![])).is_err()
+        );
+        assert!(
+            validate_axis_config(&sample_axis("wght", "W", 0.0, 0.0, 32768.0, vec![])).is_err()
+        );
+        assert!(
+            validate_axis_config(&sample_axis(
+                "wght",
+                "W",
+                50_000.0,
+                50_000.0,
+                100_000.0,
+                vec![]
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_resolve_source_axes_rejects_duplicate_source_tags_and_pads_truncated() {
+        let dup_font = Font::load_from_string(
+            r#"{
+.formatVersion = 3;
+axes = ({ name = First; tag = ab; }, { name = Second; tag = "ab  "; });
+familyName = "Test";
+fontMaster = ({ axesValues = (0, 0); id = "M1"; name = Regular; });
+glyphs = ();
+unitsPerEm = 1000;
+}"#,
+        )
+        .unwrap();
+        assert!(resolve_source_axes(vec![], &dup_font).is_err());
+
+        let mut trunc_font = Font::load_from_string(
+            r#"{
+.formatVersion = 3;
+axes = ({ name = Weight; tag = wght; }, { name = Width; tag = wdth; });
+familyName = "Test";
+fontMaster = (
+  { axesValues = (400, 200); id = "M1"; name = Regular; },
+  { axesValues = (400, 200); id = "M2"; name = Truncated; }
+);
+glyphs = ();
+unitsPerEm = 1000;
+}"#,
+        )
+        .unwrap();
+        trunc_font.masters[1].axes_values.truncate(1);
+
+        let mut space = FontSpace::default();
+        populate_space_from_source(&mut space, &trunc_font).unwrap();
+        let wdth = Tag::new(b"wdth");
+        assert_eq!(space.axes[1].min, 0.0);
+        assert_eq!(space.axes[1].default, 0.0);
+        assert_eq!(space.axes[1].max, 200.0);
+        assert_eq!(space.sources[0].location.get(wdth).unwrap().to_f64(), 200.0);
+        assert_eq!(space.sources[1].location.get(wdth).unwrap().to_f64(), 0.0);
+    }
+
+    #[test]
+    fn test_to_ir_variations_clamps_and_drops_out_of_range_rules() {
+        let fill = Tag::new(b"FILL");
+        let slnt = Tag::new(b"slnt");
+        let grad = Tag::new(b"GRAD");
+        let axes = to_ir_axes(&[
+            sample_axis(
+                "FILL",
+                "Fill",
+                0.0,
+                0.0,
+                1.0,
+                vec![[0.0, 0.0], [1.0, 100.0]],
+            ),
+            sample_axis(
+                "slnt",
+                "Slant",
+                -12.0,
+                0.0,
+                0.0,
+                vec![[-12.0, 12.0], [0.0, 0.0]],
+            ),
+        ])
+        .unwrap();
+        let sub = vec![(GlyphName::from("a"), GlyphName::from("b"))];
+
+        // Partial overlap clamps explicit bounds while preserving open-ended `None`.
+        let rules = vec![
+            SpaceRule {
+                conditions: vec![(fill, Some(50.0), Some(200.0))],
+                substitutions: sub.clone(),
+            },
+            SpaceRule {
+                conditions: vec![(fill, None, Some(200.0))],
+                substitutions: sub.clone(),
+            },
+            SpaceRule {
+                conditions: vec![(fill, Some(-10.0), None)],
+                substitutions: sub.clone(),
+            },
+            SpaceRule {
+                conditions: vec![(fill, Some(100.0), Some(200.0))],
+                substitutions: sub.clone(),
+            },
+            SpaceRule {
+                conditions: vec![(slnt, Some(-5.0), Some(6.0))],
+                substitutions: sub.clone(),
+            },
+            // Wholly out-of-range rules are dropped.
+            SpaceRule {
+                conditions: vec![(fill, Some(101.0), Some(200.0))],
+                substitutions: sub.clone(),
+            },
+            SpaceRule {
+                conditions: vec![(fill, Some(101.0), None)],
+                substitutions: sub.clone(),
+            },
+            SpaceRule {
+                conditions: vec![(fill, None, Some(-1.0))],
+                substitutions: sub.clone(),
+            },
+            SpaceRule {
+                conditions: vec![(fill, Some(50.0), None), (slnt, Some(20.0), Some(30.0))],
+                substitutions: sub.clone(),
+            },
+        ];
+        let rclt = to_ir_variations(&rules, &axes).unwrap().unwrap();
+        let got: Vec<(Tag, Option<f64>, Option<f64>)> = rclt
+            .rules
+            .iter()
+            .map(|r| {
+                let c = r.conditions[0][0];
+                (c.axis, c.min.map(|v| v.to_f64()), c.max.map(|v| v.to_f64()))
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (fill, Some(50.0), Some(100.0)),
+                (fill, None, Some(100.0)),
+                (fill, Some(0.0), None),
+                (fill, Some(100.0), Some(100.0)),
+                (slnt, Some(0.0), Some(6.0)),
+            ]
+        );
+
+        // Dropping every rule yields `Ok(None)`.
+        let all_dropped = vec![SpaceRule {
+            conditions: vec![(fill, Some(500.0), Some(600.0))],
+            substitutions: sub.clone(),
+        }];
+        assert!(to_ir_variations(&all_dropped, &axes).unwrap().is_none());
+
+        // Unknown axis still errors even if another condition is out of range.
+        let unknown_with_empty = vec![SpaceRule {
+            conditions: vec![(fill, Some(500.0), Some(600.0)), (grad, Some(0.0), None)],
+            substitutions: sub,
+        }];
+        assert!(to_ir_variations(&unknown_with_empty, &axes).is_err());
+    }
+
+    #[test]
+    fn test_clamp_conditions_to_axes() {
+        let fill = Tag::new(b"FILL");
+        let slnt = Tag::new(b"slnt");
+        let rond = Tag::new(b"ROND");
+        let short = Tag::new(b"ab  ");
+        let grad = Tag::new(b"GRAD");
+        let axes = vec![
+            sample_axis(
+                "FILL",
+                "Fill",
+                0.0,
+                0.0,
+                1.0,
+                vec![[0.0, 0.0], [1.0, 100.0]],
+            ),
+            sample_axis(
+                "slnt",
+                "Slant",
+                -12.0,
+                0.0,
+                0.0,
+                vec![[-12.0, 12.0], [0.0, 0.0]],
+            ),
+            sample_axis("ROND", "Roundness", 0.0, 0.0, 0.0, vec![[0.0, 50.0]]),
+            sample_axis("ab", "Short", 0.0, 0.0, 10.0, vec![]),
+        ];
+
+        // In-range, partial clamp, open-ended `None`, touching boundary, reversed, point, padded.
+        assert_eq!(
+            clamp_conditions_to_axes(&[(fill, Some(25.0), Some(75.0))], &axes).unwrap(),
+            Some(vec![(fill, Some(25.0), Some(75.0))])
+        );
+        assert_eq!(
+            clamp_conditions_to_axes(&[(fill, Some(-10.0), Some(200.0))], &axes).unwrap(),
+            Some(vec![(fill, Some(0.0), Some(100.0))])
+        );
+        assert_eq!(
+            clamp_conditions_to_axes(&[(fill, None, Some(200.0))], &axes).unwrap(),
+            Some(vec![(fill, None, Some(100.0))])
+        );
+        assert_eq!(
+            clamp_conditions_to_axes(&[(fill, Some(-10.0), None)], &axes).unwrap(),
+            Some(vec![(fill, Some(0.0), None)])
+        );
+        assert_eq!(
+            clamp_conditions_to_axes(&[(fill, Some(100.0), Some(200.0))], &axes).unwrap(),
+            Some(vec![(fill, Some(100.0), Some(100.0))])
+        );
+        assert_eq!(
+            clamp_conditions_to_axes(&[(slnt, Some(-5.0), Some(6.0))], &axes).unwrap(),
+            Some(vec![(slnt, Some(0.0), Some(6.0))])
+        );
+        assert_eq!(
+            clamp_conditions_to_axes(&[(rond, Some(0.0), Some(100.0))], &axes).unwrap(),
+            Some(vec![(rond, Some(50.0), Some(50.0))])
+        );
+        assert_eq!(
+            clamp_conditions_to_axes(&[(short, Some(-2.0), Some(5.0))], &axes).unwrap(),
+            Some(vec![(short, Some(0.0), Some(5.0))])
+        );
+
+        // Wholly out-of-range conditions drop the entire rule.
+        assert_eq!(
+            clamp_conditions_to_axes(&[(fill, Some(101.0), Some(200.0))], &axes).unwrap(),
+            None
+        );
+        assert_eq!(
+            clamp_conditions_to_axes(&[(fill, Some(101.0), None)], &axes).unwrap(),
+            None
+        );
+        assert_eq!(
+            clamp_conditions_to_axes(&[(fill, None, Some(-1.0))], &axes).unwrap(),
+            None
+        );
+        assert_eq!(
+            clamp_conditions_to_axes(&[(slnt, Some(-5.0), Some(-1.0))], &axes).unwrap(),
+            None
+        );
+        assert_eq!(
+            clamp_conditions_to_axes(&[(rond, Some(60.0), Some(100.0))], &axes).unwrap(),
+            None
+        );
+        assert_eq!(
+            clamp_conditions_to_axes(
+                &[(fill, Some(50.0), None), (slnt, Some(20.0), Some(30.0))],
+                &axes,
+            )
+            .unwrap(),
+            None
+        );
+
+        // Unknown axis errors even when an earlier condition is empty.
+        let err = clamp_conditions_to_axes(
+            &[(fill, Some(500.0), Some(600.0)), (grad, Some(0.0), None)],
+            &axes,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidConfig(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn test_resolve_source_axes_validates_inferred_axes() {
+        for bad_val in [-32_769.0_f64, 32_768.0, 50_000.0] {
+            let mut font = Font::load_from_string(
+                r#"{
+.formatVersion = 3;
+axes = ({ name = Weight; tag = wght; });
+familyName = "Test";
+fontMaster = ({ axesValues = (400); id = "M1"; name = Regular; });
+glyphs = ();
+unitsPerEm = 1000;
+}"#,
+            )
+            .unwrap();
+            font.masters[0].axes_values[0] = bad_val.into();
+            let err = resolve_source_axes(vec![], &font).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidConfig(ref msg) if msg.contains("Fixed")),
+                "expected Fixed range error for {bad_val}, got {err:?}"
+            );
+        }
+
+        for blank in ["", "   \t"] {
+            let mut font = Font::load_from_string(
+                r#"{
+.formatVersion = 3;
+axes = ({ name = Weight; tag = wght; });
+familyName = "Test";
+fontMaster = ({ axesValues = (400); id = "M1"; name = Regular; });
+glyphs = ();
+unitsPerEm = 1000;
+}"#,
+            )
+            .unwrap();
+            font.axes[0].name = blank.to_owned();
+            let err = resolve_source_axes(vec![], &font).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidConfig(ref msg) if msg.contains("empty")),
+                "expected blank-name error for {blank:?}, got {err:?}"
+            );
+
+            // An explicit configured axis supplies a valid name and bypasses inference.
+            let configured = vec![sample_axis("wght", "Weight", 400.0, 400.0, 400.0, vec![])];
+            assert!(resolve_source_axes(configured, &font).is_ok());
+        }
+    }
+
+    #[test]
+    fn test_filter_off_point_axis_masters() {
+        let fill = Tag::new(b"FILL");
+        let wght = Tag::new(b"wght");
+        let loc = |pairs: &[(Tag, f64)]| -> DesignLocation {
+            pairs
+                .iter()
+                .map(|&(t, v)| (t, DesignCoord::new(v)))
+                .collect()
+        };
+        let mk_sources = || {
+            vec![
+                SourceLocation {
+                    pool_idx: 0,
+                    style_name: "On".into(),
+                    location: loc(&[(fill, 0.0), (wght, 400.0)]),
+                },
+                SourceLocation {
+                    pool_idx: 1,
+                    style_name: "Near".into(),
+                    location: loc(&[(fill, 5e-10), (wght, 700.0)]),
+                },
+                SourceLocation {
+                    pool_idx: 2,
+                    style_name: "Off".into(),
+                    location: loc(&[(fill, 100.0), (wght, 700.0)]),
+                },
+                SourceLocation {
+                    pool_idx: 3,
+                    style_name: "JustOff".into(),
+                    location: loc(&[(fill, -1e-6), (wght, 400.0)]),
+                },
+                SourceLocation {
+                    pool_idx: 4,
+                    style_name: "Omitted".into(),
+                    location: loc(&[(wght, 550.0)]),
+                },
+            ]
+        };
+
+        // No point axes -> sources left untouched.
+        let mut ranged = FontSpace {
+            axes: vec![
+                sample_axis("FILL", "Fill", 0.0, 0.0, 100.0, vec![]),
+                sample_axis("wght", "Weight", 400.0, 400.0, 700.0, vec![]),
+            ],
+            sources: mk_sources(),
+            ..FontSpace::default()
+        };
+        filter_off_point_axis_masters(&mut ranged, &[]).unwrap();
+        assert_eq!(ranged.sources.len(), 5);
+
+        // Surviving point axis filters out masters beyond LOCATION_EPSILON.
+        let mut pinned = FontSpace {
+            axes: vec![
+                sample_axis("FILL", "Fill", 0.0, 0.0, 0.0, vec![]),
+                sample_axis("wght", "Weight", 400.0, 400.0, 700.0, vec![]),
+            ],
+            sources: mk_sources(),
+            ..FontSpace::default()
+        };
+        // Excluding the point axis itself leaves sources unchanged.
+        filter_off_point_axis_masters(&mut pinned, &[fill]).unwrap();
+        assert_eq!(pinned.sources.len(), 5);
+
+        // Excluding a different axis still filters off-point-axis masters.
+        filter_off_point_axis_masters(&mut pinned, &[wght]).unwrap();
+        let kept: Vec<&str> = pinned
+            .sources
+            .iter()
+            .map(|s| s.style_name.as_str())
+            .collect();
+        assert_eq!(kept, vec!["On", "Near", "Omitted"]);
+
+        // Mapped point axis filters against its mapped default design coordinate (100).
+        let mut mapped = FontSpace {
+            axes: vec![
+                sample_axis("FILL", "Fill", 0.0, 0.0, 0.0, vec![[0.0, 100.0]]),
+                sample_axis("wght", "Weight", 400.0, 400.0, 700.0, vec![]),
+            ],
+            sources: mk_sources(),
+            ..FontSpace::default()
+        };
+        filter_off_point_axis_masters(&mut mapped, &[]).unwrap();
+        let kept: Vec<&str> = mapped
+            .sources
+            .iter()
+            .map(|s| s.style_name.as_str())
+            .collect();
+        assert_eq!(kept, vec!["Off", "Omitted"]);
+
+        // Invalid surviving point axis map fails without mutating `space.sources`.
+        let mut invalid = FontSpace {
+            axes: vec![sample_axis(
+                "FILL",
+                "Fill",
+                0.0,
+                0.0,
+                0.0,
+                vec![[1.0, 100.0]],
+            )],
+            sources: mk_sources(),
+            ..FontSpace::default()
+        };
+        assert!(matches!(
+            filter_off_point_axis_masters(&mut invalid, &[]),
+            Err(Error::InvalidConfig(_))
+        ));
+        assert_eq!(invalid.sources.len(), 5);
     }
 }

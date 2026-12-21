@@ -1278,3 +1278,482 @@ versionMinor = 0;
     assert!(cmap.map_codepoint(0xE902u32).is_none());
     assert!(cmap.map_codepoint(0xE903u32).is_none());
 }
+
+#[test]
+fn test_drop_axes_orphan_pruning_ignores_alias_merges_and_keeps_unlisted_canonical() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_path = tmp.path().join("sources/OrphanAliases.glyphs");
+    std::fs::create_dir_all(src_path.parent().unwrap()).expect("mkdir sources");
+    let icon_layers = || [square_layer("M_REG", 120.0), square_layer("M_BOLD", 80.0)];
+    let mut glyph_entries = vec![
+        glyph_entry(
+            ".notdef",
+            None,
+            &[square_layer("M_REG", 100.0), square_layer("M_BOLD", 80.0)],
+        ),
+        glyph_entry("home", Some(0xE88A), &icon_layers()),
+        glyph_entry("home.fill", None, &icon_layers()),
+        glyph_entry("star", Some(0xE838), &icon_layers()),
+        glyph_entry("memo", None, &icon_layers()),
+        glyph_entry("old_home", Some(0xE999), &icon_layers()),
+        glyph_entry("note", None, &icon_layers()),
+    ];
+    for (name, ch) in [
+        ("a", b'a'),
+        ("d", b'd'),
+        ("e", b'e'),
+        ("f", b'f'),
+        ("g", b'g'),
+        ("h", b'h'),
+        ("k", b'k'),
+        ("l", b'l'),
+        ("m", b'm'),
+        ("n", b'n'),
+        ("o", b'o'),
+        ("p", b'p'),
+        ("r", b'r'),
+        ("s", b's'),
+        ("t", b't'),
+        ("v", b'v'),
+        ("underscore", b'_'),
+    ] {
+        glyph_entries.push(glyph_entry(
+            name,
+            Some(ch as u32),
+            &[square_layer("M_REG", 200.0), square_layer("M_BOLD", 180.0)],
+        ));
+    }
+    let glyphs = glyph_entries.join(",\n");
+    let plist = format!(
+        r#"{{
+.formatVersion = 3;
+axes = ({{ name = Fill; tag = FILL; }}, {{ name = Weight; tag = wght; }});
+familyName = "Orphan Alias Icons";
+fontMaster = (
+  {{ axesValues = (0, 80); id = "M_REG"; metricValues = ({{ pos = 960; }}, {{ pos = 960; }}, {{ pos = 0; }}, {{ pos = 0; }}, {{ pos = 960; }}); name = Regular; }},
+  {{ axesValues = (0, 126); id = "M_BOLD"; metricValues = ({{ pos = 960; }}, {{ pos = 960; }}, {{ pos = 0; }}, {{ pos = 0; }}, {{ pos = 960; }}); name = Bold; }}
+);
+glyphs = ({glyphs});
+metrics = ({{ type = ascender; }}, {{ type = "cap height"; }}, {{ type = descender; }}, {{ type = "italic angle"; }}, {{ type = "x-height"; }});
+unitsPerEm = 960;
+versionMajor = 1;
+versionMinor = 0;
+}}"#
+    );
+    std::fs::write(&src_path, plist).expect("write glyphs");
+
+    let cfg_dir = tmp.path().join("configs");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir configs");
+    // `star` is intentionally unlisted in `.nam` to verify it keeps `0xE838` alongside `fav_star`.
+    std::fs::write(
+        cfg_dir.join("icons.nam"),
+        "0xE88A home\n0xE901 old_home\n0xF010 note\n0xF011 ghost_note\n0xF002 kept_home\n0xF003 fav_star\n",
+    )
+    .expect("write nam");
+    let manifest_path = cfg_dir.join("orphan_aliases.json");
+    std::fs::write(
+        &manifest_path,
+        format!(
+            r#"{{
+  "source": "../sources/OrphanAliases.glyphs",
+  "codepoints": "icons.nam",
+  "axes": {axes},
+  "rules": {{
+    "manual": [
+      {{ "if": {{ "FILL": [99, null] }}, "sub": {{ "home": "home.fill" }} }},
+      {{ "if": {{ "FILL": [99, null] }}, "sub": {{ "star": "memo" }} }}
+    ]
+  }},
+  "ligatures": {{
+    "aliases": {{
+      "old_home": "home.fill",
+      "note": "memo",
+      "ghost_note": "memo",
+      "kept_home": "home",
+      "fav_star": "star"
+    }}
+  }},
+  "targets": {{
+    "nofill": {{
+      "output": "OUT/OrphanAliases[wght].ttf",
+      "drop_axes": ["FILL"]
+    }}
+  }}
+}}"#,
+            axes = fill_wght_axes_json()
+        ),
+    )
+    .expect("write manifest");
+
+    let built = Compiler::new([manifest_path])
+        .compile()
+        .expect("compile orphan aliases");
+    let fref = FontRef::new(&built[0].bytes).expect("parse ttf");
+    let num_glyphs = fref.maxp().expect("maxp").num_glyphs();
+    let post = fref.post().expect("post");
+    let post_names: Vec<&str> = (0..num_glyphs)
+        .filter_map(|gid| post.glyph_name(GlyphId16::new(gid)))
+        .collect();
+    assert!(!post_names.contains(&"home.fill"));
+    assert!(
+        !post_names.contains(&"memo"),
+        "unencoded dropped-rule RHS must be pruned despite `.nam` aliases pointing at it"
+    );
+
+    let cmap = fref.cmap().expect("cmap");
+    let name_for_cp = |cp: u32| {
+        cmap.map_codepoint(cp)
+            .and_then(|gid| GlyphId16::try_from(gid).ok())
+            .and_then(|gid16| post.glyph_name(gid16))
+    };
+    // Aliases targeting pruned orphans are not removed, so exported alias glyphs keep `.nam` CPs.
+    assert_eq!(name_for_cp(0xE901), Some("old_home"));
+    assert_eq!(name_for_cp(0xE999), None);
+    assert_eq!(name_for_cp(0xF010), Some("note"));
+    assert_eq!(name_for_cp(0xF011), None);
+    // Surviving aliases merge onto both listed (`home`) and unlisted (`star`) canonical glyphs.
+    assert_eq!(name_for_cp(0xE88A), Some("home"));
+    assert_eq!(name_for_cp(0xF002), Some("home"));
+    assert_eq!(name_for_cp(0xE838), Some("star"));
+    assert_eq!(name_for_cp(0xF003), Some("star"));
+}
+
+#[test]
+fn test_unprefixed_leading_digit_and_unrepresentable_glyphs_compile_end_to_end() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_path = tmp.path().join("sources/Digits.glyphs");
+    std::fs::create_dir_all(src_path.parent().unwrap()).expect("mkdir sources");
+    let icon_layers = || [square_layer("M_REG", 120.0), square_layer("M_BOLD", 80.0)];
+    let mut glyph_entries = vec![
+        glyph_entry(
+            ".notdef",
+            None,
+            &[square_layer("M_REG", 100.0), square_layer("M_BOLD", 80.0)],
+        ),
+        glyph_entry("home", Some(0xE88A), &icon_layers()),
+        glyph_entry("10k", Some(0xE950), &icon_layers()),
+        glyph_entry("10k.fill", None, &icon_layers()),
+        glyph_entry("-ab", None, &icon_layers()),
+        glyph_entry("a+b", None, &icon_layers()),
+    ];
+    for (name, ch) in [
+        ("h", Some(b'h' as u32)),
+        ("o", Some(b'o' as u32)),
+        ("m", Some(b'm' as u32)),
+        ("e", Some(b'e' as u32)),
+        ("digit_zero", Some(b'0' as u32)),
+    ] {
+        glyph_entries.push(glyph_entry(name, ch, &icon_layers()));
+    }
+    let plist = format!(
+        r#"{{
+.formatVersion = 3;
+axes = ({{ name = Fill; tag = FILL; }}, {{ name = Weight; tag = wght; }});
+familyName = "Digit Icons";
+fontMaster = (
+  {{ axesValues = (0, 80); id = "M_REG"; metricValues = ({{ pos = 960; }}, {{ pos = 960; }}, {{ pos = 0; }}, {{ pos = 0; }}, {{ pos = 960; }}); name = Regular; }},
+  {{ axesValues = (0, 126); id = "M_BOLD"; metricValues = ({{ pos = 960; }}, {{ pos = 960; }}, {{ pos = 0; }}, {{ pos = 0; }}, {{ pos = 960; }}); name = Bold; }}
+);
+glyphs = ({glyphs});
+metrics = ({{ type = ascender; }}, {{ type = "cap height"; }}, {{ type = descender; }}, {{ type = "italic angle"; }}, {{ type = "x-height"; }});
+unitsPerEm = 960;
+versionMajor = 1;
+versionMinor = 0;
+}}"#,
+        glyphs = glyph_entries.join(",\n")
+    );
+    std::fs::write(&src_path, plist).expect("write glyphs");
+
+    let cfg_dir = tmp.path().join("configs");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir configs");
+    std::fs::write(
+        cfg_dir.join("icons.nam"),
+        "0xE88A home\n0xE951 10k\n0xE952 ten_k\n0xE953 ten_k_fill\n",
+    )
+    .expect("write nam");
+    let manifest_path = cfg_dir.join("digits.json");
+    std::fs::write(
+        &manifest_path,
+        format!(
+            r#"{{
+  "source": "../sources/Digits.glyphs",
+  "codepoints": "icons.nam",
+  "axes": {axes},
+  "ligatures": {{
+    "aliases": {{
+      "ten_k": "10k",
+      "ten_k_fill": "10k.fill",
+      "dash_icon": "-ab",
+      "plus_icon": "a+b"
+    }}
+  }},
+  "targets": {{
+    "full": {{ "output": "OUT/Digits.ttf" }}
+  }}
+}}"#,
+            axes = fill_wght_axes_json()
+        ),
+    )
+    .expect("write manifest");
+
+    let built = Compiler::new([manifest_path])
+        .with_options(CompileOptions {
+            curve_mode: CurveMode::Fontc,
+            ..CompileOptions::default()
+        })
+        .compile()
+        .expect("unrepresentable FEA glyph targets must be skipped without parse error");
+    let fref = FontRef::new(&built[0].bytes).expect("parse ttf");
+    let cmap = fref.cmap().expect("cmap");
+    let post = fref.post().expect("post");
+    let name_for_cp = |cp: u32| {
+        cmap.map_codepoint(cp)
+            .and_then(|gid| GlyphId16::try_from(gid).ok())
+            .and_then(|gid16| post.glyph_name(gid16))
+    };
+    assert_eq!(name_for_cp(0xE88A), Some("home"));
+    assert_eq!(name_for_cp(0xE951), Some("10k"));
+    assert_eq!(name_for_cp(0xE952), Some("10k"));
+    assert_eq!(name_for_cp(0xE950), None);
+    assert_eq!(name_for_cp(0xE953), None);
+    let gsub_tags: Vec<String> = fref
+        .gsub()
+        .expect("gsub")
+        .feature_list()
+        .expect("feature_list")
+        .feature_records()
+        .iter()
+        .map(|r| r.feature_tag().to_string())
+        .collect();
+    assert!(gsub_tags.iter().any(|t| t == "rlig"), "got {gsub_tags:?}");
+}
+
+#[test]
+fn test_coexisting_prefixed_and_unprefixed_leading_digit_glyphs_no_cmap_conflict() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_path = tmp.path().join("sources/Coexist.glyphs");
+    std::fs::create_dir_all(src_path.parent().unwrap()).expect("mkdir sources");
+    let icon_layers = || [square_layer("M_REG", 120.0), square_layer("M_BOLD", 80.0)];
+    let mut glyph_entries = vec![
+        glyph_entry(
+            ".notdef",
+            None,
+            &[square_layer("M_REG", 100.0), square_layer("M_BOLD", 80.0)],
+        ),
+        glyph_entry("home", Some(0xE88A), &icon_layers()),
+        glyph_entry("_10k", Some(0xE950), &icon_layers()),
+        glyph_entry("10k", Some(0xE955), &icon_layers()),
+        glyph_entry("_20k", Some(0xE960), &icon_layers()),
+        glyph_entry("20k", Some(0xE965), &icon_layers()),
+        glyph_entry("_30k", None, &icon_layers()),
+        glyph_entry("30k", None, &icon_layers()),
+    ];
+    for (name, ch) in [
+        ("h", b'h'),
+        ("o", b'o'),
+        ("m", b'm'),
+        ("e", b'e'),
+        ("t", b't'),
+        ("n", b'n'),
+        ("k", b'k'),
+        ("underscore", b'_'),
+        ("digit_zero", b'0'),
+        ("digit_one", b'1'),
+        ("digit_two", b'2'),
+        ("digit_three", b'3'),
+    ] {
+        glyph_entries.push(glyph_entry(name, Some(ch as u32), &icon_layers()));
+    }
+    let plist = format!(
+        r#"{{
+.formatVersion = 3;
+axes = ({{ name = Fill; tag = FILL; }}, {{ name = Weight; tag = wght; }});
+familyName = "Coexist Icons";
+fontMaster = (
+  {{ axesValues = (0, 80); id = "M_REG"; metricValues = ({{ pos = 960; }}, {{ pos = 960; }}, {{ pos = 0; }}, {{ pos = 0; }}, {{ pos = 960; }}); name = Regular; }},
+  {{ axesValues = (0, 126); id = "M_BOLD"; metricValues = ({{ pos = 960; }}, {{ pos = 960; }}, {{ pos = 0; }}, {{ pos = 0; }}, {{ pos = 960; }}); name = Bold; }}
+);
+glyphs = ({glyphs});
+metrics = ({{ type = ascender; }}, {{ type = "cap height"; }}, {{ type = descender; }}, {{ type = "italic angle"; }}, {{ type = "x-height"; }});
+unitsPerEm = 960;
+versionMajor = 1;
+versionMinor = 0;
+}}"#,
+        glyphs = glyph_entries.join(",\n")
+    );
+    std::fs::write(&src_path, plist).expect("write glyphs");
+
+    let cfg_dir = tmp.path().join("configs");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir configs");
+    std::fs::write(
+        cfg_dir.join("icons.nam"),
+        "0xE88A home\n0xE951 10k\n0xE952 ten_k\n0xE961 20k\n0xE971 30k\n",
+    )
+    .expect("write nam");
+    let manifest_path = cfg_dir.join("coexist.json");
+    std::fs::write(
+        &manifest_path,
+        format!(
+            r#"{{
+  "source": "../sources/Coexist.glyphs",
+  "codepoints": "icons.nam",
+  "axes": {axes},
+  "ligatures": {{
+    "aliases": {{
+      "ten_k": "10k",
+      "20k": "home"
+    }}
+  }},
+  "targets": {{
+    "full": {{ "output": "OUT/Full.ttf" }},
+    "nofill": {{ "output": "OUT/NoFill.ttf", "drop_axes": ["FILL"] }},
+    "only_unprefixed": {{ "output": "OUT/OnlyUnprefixed.ttf", "exclude": ["^_10k$"] }}
+  }}
+}}"#,
+            axes = fill_wght_axes_json()
+        ),
+    )
+    .expect("write manifest");
+
+    let built = Compiler::new([manifest_path])
+        .with_options(CompileOptions {
+            curve_mode: CurveMode::Fontc,
+            ..CompileOptions::default()
+        })
+        .compile()
+        .expect("coexisting _10k and 10k must compile without CmapConflict");
+    assert_eq!(built.len(), 3);
+
+    for path in ["OUT/Full.ttf", "OUT/NoFill.ttf"] {
+        let font = built
+            .iter()
+            .find(|f| f.output_path == Path::new(path))
+            .expect("target font");
+        let fref = FontRef::new(&font.bytes).expect("parse ttf");
+        let cmap = fref.cmap().expect("cmap");
+        let post = fref.post().expect("post");
+        let name_for_cp = |cp: u32| {
+            cmap.map_codepoint(cp)
+                .and_then(|gid| GlyphId16::try_from(gid).ok())
+                .and_then(|gid16| post.glyph_name(gid16))
+        };
+        assert_eq!(name_for_cp(0xE951), Some("_10k"), "{path}");
+        assert_eq!(name_for_cp(0xE952), Some("_10k"), "{path}");
+        assert_eq!(name_for_cp(0xE950), None, "{path}");
+        assert_eq!(name_for_cp(0xE955), Some("10k"), "{path}");
+        // `20k -> home` removes `_20k` without wiping coexisting `20k`'s own source unicode.
+        assert_eq!(name_for_cp(0xE88A), Some("home"), "{path}");
+        assert_eq!(name_for_cp(0xE961), Some("home"), "{path}");
+        assert_eq!(name_for_cp(0xE960), None, "{path}");
+        assert_eq!(name_for_cp(0xE965), Some("20k"), "{path}");
+        // Unencoded `30k` stays unencoded while `_30k` receives `0xE971`.
+        assert_eq!(name_for_cp(0xE971), Some("_30k"), "{path}");
+    }
+
+    // When `_10k` is excluded via raw regex, `10k` receives the normalized `.nam`/alias codepoints.
+    let only = built
+        .iter()
+        .find(|f| f.output_path == Path::new("OUT/OnlyUnprefixed.ttf"))
+        .expect("only_unprefixed font");
+    let only_ref = FontRef::new(&only.bytes).expect("parse ttf");
+    let cmap = only_ref.cmap().expect("cmap");
+    let post = only_ref.post().expect("post");
+    let name_for_cp = |cp: u32| {
+        cmap.map_codepoint(cp)
+            .and_then(|gid| GlyphId16::try_from(gid).ok())
+            .and_then(|gid16| post.glyph_name(gid16))
+    };
+    assert_eq!(name_for_cp(0xE951), Some("10k"));
+    assert_eq!(name_for_cp(0xE952), Some("10k"));
+    assert_eq!(name_for_cp(0xE955), None);
+}
+
+#[test]
+fn test_drop_axes_ignores_off_default_masters_on_surviving_point_axis() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_path = tmp.path().join("sources/PointAxis.glyphs");
+    std::fs::create_dir_all(src_path.parent().unwrap()).expect("mkdir sources");
+    let layers = || {
+        [
+            square_layer("M_REG", 120.0),
+            square_layer("M_BOLD", 80.0),
+            square_layer("M_OFF", 60.0),
+        ]
+    };
+    let plist = format!(
+        r#"{{
+.formatVersion = 3;
+axes = (
+  {{ name = Fill; tag = FILL; }},
+  {{ name = Roundness; tag = ROND; }},
+  {{ name = Weight; tag = wght; }}
+);
+familyName = "Point Axis Icons";
+fontMaster = (
+  {{ axesValues = (0, 0, 80); id = "M_REG"; metricValues = ({{ pos = 960; }}, {{ pos = 960; }}, {{ pos = 0; }}, {{ pos = 0; }}, {{ pos = 960; }}); name = Regular; }},
+  {{ axesValues = (0, 0, 126); id = "M_BOLD"; metricValues = ({{ pos = 960; }}, {{ pos = 960; }}, {{ pos = 0; }}, {{ pos = 0; }}, {{ pos = 960; }}); name = Bold; }},
+  {{ axesValues = (100, 100, 126); id = "M_OFF"; metricValues = ({{ pos = 960; }}, {{ pos = 960; }}, {{ pos = 0; }}, {{ pos = 0; }}, {{ pos = 960; }}); name = OffPoint; }}
+);
+glyphs = (
+  {notdef},
+  {home}
+);
+metrics = ({{ type = ascender; }}, {{ type = "cap height"; }}, {{ type = descender; }}, {{ type = "italic angle"; }}, {{ type = "x-height"; }});
+unitsPerEm = 960;
+versionMajor = 1;
+versionMinor = 0;
+}}"#,
+        notdef = glyph_entry(".notdef", None, &layers()),
+        home = glyph_entry("home", Some(0xE88A), &layers()),
+    );
+    std::fs::write(&src_path, plist).expect("write glyphs");
+
+    let cfg_dir = tmp.path().join("configs");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir configs");
+    let manifest_path = cfg_dir.join("point.json");
+    std::fs::write(
+        &manifest_path,
+        r#"{
+  "source": "../sources/PointAxis.glyphs",
+  "axes": [
+    { "tag": "FILL", "name": "Fill", "min": 0, "default": 0, "max": 0 },
+    { "tag": "ROND", "name": "Roundness", "min": 0, "default": 0, "max": 100 },
+    { "tag": "wght", "name": "Weight", "min": 400, "default": 400, "max": 700, "map": [[400, 80], [700, 126]] }
+  ],
+  "targets": {
+    "drop_rond": { "output": "OUT/DropRond.ttf", "drop_axes": ["ROND"] },
+    "drop_fill": { "output": "OUT/DropFill.ttf", "drop_axes": ["FILL"] }
+  }
+}"#,
+    )
+    .expect("write manifest");
+
+    // `M_OFF` sits off surviving point axis `FILL=0`, so dropping `ROND` ignores it and succeeds.
+    let built = Compiler::new([manifest_path.clone()])
+        .with_options(CompileOptions {
+            targets: vec!["drop_rond".to_owned()],
+            curve_mode: CurveMode::Fontc,
+            ..CompileOptions::default()
+        })
+        .compile()
+        .expect("dropping ROND must ignore master off surviving point axis FILL");
+    let fref = FontRef::new(&built[0].bytes).expect("parse ttf");
+    assert_eq!(fref.fvar().expect("fvar").axis_count(), 1);
+    assert_eq!(
+        fref.fvar().expect("fvar").axes().expect("axes")[0]
+            .axis_tag()
+            .to_string(),
+        "wght"
+    );
+
+    // Dropping the point axis `FILL` itself still validates `M_OFF` (missing `(0, 100, 126)`).
+    let err = Compiler::new([manifest_path])
+        .with_options(CompileOptions {
+            targets: vec!["drop_fill".to_owned()],
+            curve_mode: CurveMode::Fontc,
+            ..CompileOptions::default()
+        })
+        .compile()
+        .expect_err("dropping point axis FILL must still require a default master per group");
+    assert!(err.to_string().contains("FILL"), "got: {err}");
+}

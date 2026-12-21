@@ -9,9 +9,10 @@ use fontdrasil::types::Axes;
 use fontdrasil::variations::{RoundingBehaviour, VariationModel};
 use fontir::ir;
 use kurbo::{BezPath, PathEl, Point};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, hash_map::Entry};
 
-const LOCATION_EPSILON: f64 = 1e-9;
+/// Per-axis design-space tolerance for matching master and default locations.
+pub(crate) const LOCATION_EPSILON: f64 = 1e-9;
 
 /// Reusable per-thread flat scratch buffers eliminating per-glyph `Vec<f64>` heap allocations.
 #[derive(Clone, Debug, Default)]
@@ -31,6 +32,13 @@ pub(crate) struct SynthVariationPlan {
     target_weights: Vec<Vec<(usize, f64)>>,
 }
 
+/// Builds a [`NormalizedLocation`] set to exact `0.0` across every axis in `axes`.
+pub(crate) fn origin_normalized_location(axes: &Axes) -> NormalizedLocation {
+    axes.iter()
+        .map(|axis| (axis.tag, NormalizedCoord::default()))
+        .collect()
+}
+
 /// Precomputes normalized axis-fitted master/target coordinates and sparse linear interpolation
 /// weights from [`VariationModel`].
 pub(crate) fn build_synth_variation_plan(
@@ -39,20 +47,35 @@ pub(crate) fn build_synth_variation_plan(
     target_locations: &[DesignLocation],
 ) -> Result<SynthVariationPlan> {
     let axis_order = axes.axis_order();
+    let default_master_idx = source_locations
+        .iter()
+        .position(|m| is_default_design_location(axes, m, 0.0))
+        .or_else(|| {
+            source_locations
+                .iter()
+                .position(|m| is_default_design_location(axes, m, LOCATION_EPSILON))
+        });
+    let origin_nloc = origin_normalized_location(axes);
+    // Snap every near-default master within `LOCATION_EPSILON` to exact origin so duplicates
+    // deduplicate cleanly instead of creating spurious near-zero variation regions.
     let authored_locs: Vec<NormalizedLocation> = source_locations
         .iter()
-        .map(|m| to_fitted_normalized_location(axes, m))
+        .map(|m| {
+            if is_default_design_location(axes, m, LOCATION_EPSILON) {
+                origin_nloc.clone()
+            } else {
+                to_fitted_normalized_location(axes, m)
+            }
+        })
         .collect();
     let synth_locs: Vec<NormalizedLocation> = target_locations
         .iter()
         .map(|m| to_fitted_normalized_location(axes, m))
         .collect();
-    let default_master_idx = authored_locs
-        .iter()
-        .position(NormalizedLocation::is_default)
-        .unwrap_or(0);
     let source_refs: Vec<&NormalizedLocation> = authored_locs.iter().collect();
-    let target_weights = compile_weights(&axis_order, &source_refs, &synth_locs)?;
+    let target_weights =
+        compile_weights(&axis_order, &source_refs, &synth_locs, default_master_idx)?;
+    let default_master_idx = default_master_idx.unwrap_or(0);
 
     Ok(SynthVariationPlan {
         axis_order,
@@ -92,15 +115,20 @@ pub(crate) fn execute_schedule_for_masters(
     }
 
     // Sparse fallback when a glyph is defined only in a subset of masters.
-    let (present_locs, present_masters): (Vec<&NormalizedLocation>, Vec<&ir::GlyphInstance>) =
-        masters
-            .iter()
-            .zip(&plan.authored_locs)
-            .filter_map(|(slot, loc)| slot.as_ref().map(|m| (loc, m)))
-            .unzip();
-    let Some(template) = masters
-        .get(plan.default_master_idx)
-        .and_then(Option::as_ref)
+    let mut present_locs = Vec::with_capacity(masters.len());
+    let mut present_masters = Vec::with_capacity(masters.len());
+    let mut present_default = None;
+    for (idx, (slot, loc)) in masters.iter().zip(&plan.authored_locs).enumerate() {
+        if let Some(m) = slot.as_ref() {
+            if idx == plan.default_master_idx {
+                present_default = Some(present_locs.len());
+            }
+            present_locs.push(loc);
+            present_masters.push(m);
+        }
+    }
+    let Some(template) = present_default
+        .map(|idx| present_masters[idx])
         .or_else(|| present_masters.first().copied())
     else {
         return Err(Error::Synth(format!(
@@ -108,7 +136,12 @@ pub(crate) fn execute_schedule_for_masters(
         )));
     };
 
-    let sub_weights = compile_weights(&plan.axis_order, &present_locs, &plan.synth_locs)?;
+    let sub_weights = compile_weights(
+        &plan.axis_order,
+        &present_locs,
+        &plan.synth_locs,
+        present_default,
+    )?;
     apply_weights(&sub_weights, glyph_name, present_masters, template, scratch)
 }
 
@@ -164,24 +197,42 @@ fn compile_weights(
     axis_order: &[Tag],
     source_locs: &[&NormalizedLocation],
     target_locs: &[NormalizedLocation],
+    preferred_default: Option<usize>,
 ) -> Result<Vec<Vec<(usize, f64)>>> {
     if source_locs.is_empty() {
         return Err(Error::Synth("No source master locations provided".into()));
     }
 
-    let mut seen_refs: HashSet<&NormalizedLocation> = HashSet::with_capacity(source_locs.len());
-    let unique_sources: Vec<(usize, &NormalizedLocation)> = source_locs
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|&(_, loc)| seen_refs.insert(loc))
-        .collect();
+    let mut seen_refs: HashMap<&NormalizedLocation, usize> =
+        HashMap::with_capacity(source_locs.len());
+    let mut unique_sources: Vec<(usize, &NormalizedLocation)> =
+        Vec::with_capacity(source_locs.len());
+    for (idx, &loc) in source_locs.iter().enumerate() {
+        match seen_refs.entry(loc) {
+            Entry::Vacant(slot) => {
+                slot.insert(unique_sources.len());
+                unique_sources.push((idx, loc));
+            }
+            Entry::Occupied(slot) => {
+                // Keep exact-first selection when an earlier near-default snapped onto the same
+                // origin without reordering `unique_sources` when there are no duplicates.
+                if preferred_default == Some(idx) {
+                    unique_sources[*slot.get()].0 = idx;
+                }
+            }
+        }
+    }
     if unique_sources.len() == 1 {
         return Ok(vec![vec![(unique_sources[0].0, 1.0)]; target_locs.len()]);
     }
+    if !unique_sources.iter().any(|&(_, loc)| loc.is_default()) {
+        return Err(Error::Synth(
+            "Cannot synthesize masters without a source master at the default location".into(),
+        ));
+    }
 
     let model = VariationModel::new_extrapolating(
-        seen_refs.into_iter().cloned().collect(),
+        seen_refs.into_keys().cloned().collect(),
         axis_order.to_vec(),
     );
     let m = unique_sources.len();
@@ -199,7 +250,7 @@ fn compile_weights(
         .deltas_with_rounding(&basis, RoundingBehaviour::None)
         .map_err(|e| Error::Synth(format!("VariationModel delta computation failed: {e}")))?;
 
-    Ok(target_locs
+    target_locs
         .iter()
         .map(|target| {
             let sparse: Vec<(usize, f64)> = model
@@ -210,12 +261,14 @@ fn compile_weights(
                 .map(|(basis_idx, w)| (unique_sources[basis_idx].0, w))
                 .collect();
             if sparse.is_empty() {
-                vec![(unique_sources[0].0, 1.0)]
+                Err(Error::Synth(format!(
+                    "No source master supports synthesized location {target:?}"
+                )))
             } else {
-                sparse
+                Ok(sparse)
             }
         })
-        .collect())
+        .collect()
 }
 
 fn apply_weights<'a>(
@@ -400,7 +453,17 @@ fn to_fitted_normalized_location(axes: &Axes, design_loc: &DesignLocation) -> No
         .collect()
 }
 
-fn locations_equal(a: &DesignLocation, b: &DesignLocation) -> bool {
+fn is_default_design_location(axes: &Axes, design_loc: &DesignLocation, epsilon: f64) -> bool {
+    axes.iter().all(|axis| {
+        design_loc.get(axis.tag).is_none_or(|val| {
+            let default = axis.default.to_design(&axis.converter).to_f64();
+            (val.to_f64() - default).abs() <= epsilon
+        })
+    })
+}
+
+/// Returns `true` if `a` and `b` cover the same axis tags within [`LOCATION_EPSILON`].
+pub(crate) fn locations_equal(a: &DesignLocation, b: &DesignLocation) -> bool {
     a.iter().count() == b.iter().count()
         && a.iter().all(|(&tag, av)| {
             b.get(tag)
@@ -726,5 +789,225 @@ mod tests {
             }),
         ];
         assert!(execute_schedule_for_masters(&plan, "bad", &mismatched, &mut scratch).is_err());
+    }
+
+    #[test]
+    fn test_synth_requires_origin_when_multiple_sources_and_matches_within_epsilon() {
+        let wght = Tag::new(b"wght");
+        let axes = to_ir_axes(&[axis("wght", "Weight", 100.0, 400.0, 700.0, vec![])]).unwrap();
+        let target = vec![loc(&[(wght, 400.0)])];
+
+        // Straddling and one-sided multi-source sets without an origin master must fail.
+        assert!(matches!(
+            build_synth_variation_plan(
+                &axes,
+                &[loc(&[(wght, 100.0)]), loc(&[(wght, 700.0)])],
+                &target
+            ),
+            Err(Error::Synth(_))
+        ));
+        assert!(matches!(
+            build_synth_variation_plan(
+                &axes,
+                &[loc(&[(wght, 550.0)]), loc(&[(wght, 700.0)])],
+                &target
+            ),
+            Err(Error::Synth(_))
+        ));
+
+        // Single authored master at origin remains supported.
+        let single_plan =
+            build_synth_variation_plan(&axes, &[loc(&[(wght, 400.0)])], &[loc(&[(wght, 700.0)])])
+                .unwrap();
+        let mut scratch = SynthScratch::default();
+        let single_out = execute_schedule_for_masters(
+            &single_plan,
+            "single",
+            &[Some(rect_instance(120.0, 960.0))],
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(first_x(&single_out[0]), 120.0);
+
+        // Near-default master within LOCATION_EPSILON snaps to origin and interpolates.
+        let near_plan = build_synth_variation_plan(
+            &axes,
+            &[loc(&[(wght, 400.0 + 5e-10)]), loc(&[(wght, 700.0)])],
+            &[loc(&[(wght, 550.0)])],
+        )
+        .unwrap();
+        let near_out = execute_schedule_for_masters(
+            &near_plan,
+            "near",
+            &[
+                Some(rect_instance(100.0, 960.0)),
+                Some(rect_instance(200.0, 960.0)),
+            ],
+            &mut scratch,
+        )
+        .unwrap();
+        assert!((first_x(&near_out[0]) - 150.0).abs() < 1e-9);
+
+        // Beyond LOCATION_EPSILON is rejected as missing the origin master.
+        assert!(matches!(
+            build_synth_variation_plan(
+                &axes,
+                &[loc(&[(wght, 400.0 + 1e-6)]), loc(&[(wght, 700.0)])],
+                &[loc(&[(wght, 550.0)])],
+            ),
+            Err(Error::Synth(_))
+        ));
+
+        // Sparse glyph missing the origin master with 2+ remaining masters fails cleanly.
+        let full_plan = build_synth_variation_plan(
+            &axes,
+            &[
+                loc(&[(wght, 100.0)]),
+                loc(&[(wght, 400.0)]),
+                loc(&[(wght, 700.0)]),
+            ],
+            &[loc(&[(wght, 550.0)])],
+        )
+        .unwrap();
+        assert!(matches!(
+            execute_schedule_for_masters(
+                &full_plan,
+                "sparse_no_origin",
+                &[
+                    Some(rect_instance(50.0, 960.0)),
+                    None,
+                    Some(rect_instance(200.0, 960.0)),
+                ],
+                &mut scratch,
+            ),
+            Err(Error::Synth(_))
+        ));
+    }
+
+    #[test]
+    fn test_synth_snaps_all_near_default_masters_and_prefers_exact() {
+        let wght = Tag::new(b"wght");
+        let axes = to_ir_axes(&[axis("wght", "Weight", 100.0, 400.0, 700.0, vec![])]).unwrap();
+        let mut scratch = SynthScratch::default();
+
+        // Two near-default masters alone collapse to one unique source without ~6e11 extrapolation.
+        for (label, w0, w1, expected_x, expected_idx) in [
+            (
+                "identical_near_only",
+                400.0 + 5e-10,
+                400.0 + 5e-10,
+                100.0,
+                0,
+            ),
+            ("distinct_near_only", 400.0 + 2e-10, 400.0 + 8e-10, 100.0, 0),
+            ("near_then_exact_only", 400.0 + 2e-10, 400.0, 40.0, 1),
+        ] {
+            let plan = build_synth_variation_plan(
+                &axes,
+                &[loc(&[(wght, w0)]), loc(&[(wght, w1)])],
+                &[loc(&[(wght, 700.0)])],
+            )
+            .unwrap();
+            assert_eq!(plan.default_master_idx, expected_idx, "{label}");
+            assert!(
+                plan.authored_locs
+                    .iter()
+                    .all(NormalizedLocation::is_default)
+            );
+            let out = execute_schedule_for_masters(
+                &plan,
+                label,
+                &[
+                    Some(rect_instance(100.0, 960.0)),
+                    Some(rect_instance(40.0, 960.0)),
+                ],
+                &mut scratch,
+            )
+            .unwrap();
+            assert!(
+                (first_x(&out[0]) - expected_x).abs() < 1e-9,
+                "{label}: got {}",
+                first_x(&out[0])
+            );
+        }
+
+        // Duplicate near-default or exact+near with a Bold master avoids spurious near-zero tents
+        // and selects the exact default when present regardless of order.
+        for (label, w0, w1, i0, i1, expected_idx) in [
+            (
+                "identical_near",
+                400.0 + 5e-10,
+                400.0 + 5e-10,
+                100.0,
+                40.0,
+                0,
+            ),
+            (
+                "distinct_near",
+                400.0 + 2e-10,
+                400.0 + 8e-10,
+                100.0,
+                40.0,
+                0,
+            ),
+            ("near_then_exact", 400.0 + 2e-10, 400.0, 10.0, 100.0, 1),
+            ("exact_then_near", 400.0, 400.0 + 5e-10, 100.0, 10.0, 0),
+        ] {
+            let plan = build_synth_variation_plan(
+                &axes,
+                &[
+                    loc(&[(wght, w0)]),
+                    loc(&[(wght, w1)]),
+                    loc(&[(wght, 700.0)]),
+                ],
+                &[loc(&[(wght, 550.0)])],
+            )
+            .unwrap();
+            assert_eq!(plan.default_master_idx, expected_idx, "{label}");
+            assert!(plan.authored_locs[0].is_default(), "{label}");
+            assert!(plan.authored_locs[1].is_default(), "{label}");
+            let out = execute_schedule_for_masters(
+                &plan,
+                label,
+                &[
+                    Some(rect_instance(i0, 960.0)),
+                    Some(rect_instance(i1, 960.0)),
+                    Some(rect_instance(200.0, 960.0)),
+                ],
+                &mut scratch,
+            )
+            .unwrap();
+            assert!(
+                (first_x(&out[0]) - 150.0).abs() < 1e-9,
+                "{label}: got {}",
+                first_x(&out[0])
+            );
+        }
+
+        // Sparse fallback also preserves exact-over-near preference when both are present.
+        let sparse_plan = build_synth_variation_plan(
+            &axes,
+            &[
+                loc(&[(wght, 400.0 + 2e-10)]),
+                loc(&[(wght, 400.0)]),
+                loc(&[(wght, 700.0)]),
+                loc(&[(wght, 100.0)]),
+            ],
+            &[loc(&[(wght, 550.0)])],
+        )
+        .unwrap();
+        let sparse_out = execute_schedule_for_masters(
+            &sparse_plan,
+            "sparse_near_then_exact",
+            &[
+                Some(rect_instance(10.0, 960.0)),
+                Some(rect_instance(100.0, 960.0)),
+                Some(rect_instance(200.0, 960.0)),
+                None,
+            ],
+            &mut scratch,
+        )
+        .unwrap();
+        assert!((first_x(&sparse_out[0]) - 150.0).abs() < 1e-9);
     }
 }

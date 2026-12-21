@@ -9,7 +9,8 @@
 //! * `C2` / `C4`: cu2qu-style 2 or 4 off-curves (tangent ratio `0.75`).
 
 use super::{
-    BaseNodeKind, MasterContour, push_node, same_structure, select_ref_nodes, start_index,
+    BaseNodeKind, MasterContour, preflight_contour_group, push_node, same_structure,
+    select_ref_nodes, start_index,
 };
 use crate::error::{Error, Result};
 use fontir::ir::GlyphPathBuilder;
@@ -31,6 +32,11 @@ struct Segment {
 }
 
 impl Segment {
+    fn is_quadratic(&self) -> bool {
+        self.kind == BaseNodeKind::QCurve
+            || (self.kind == BaseNodeKind::Curve && self.offs.len() == 1)
+    }
+
     fn as_cubic(&self) -> CubicBez {
         match self.offs.as_slice() {
             [p1, p2] => CubicBez::new(self.start, *p1, *p2, self.end),
@@ -89,12 +95,16 @@ pub(super) fn convert_contour_group(
         }
         return Ok(());
     }
+    if ref_nodes.iter().all(|n| !n.is_on_curve()) {
+        return preflight_contour_group(glyph_name, group, contours_out);
+    }
     let start = start_index(ref_nodes);
 
     let segs: Vec<Vec<Segment>> = group
         .iter()
         .map(|mc| segments_from(mc.nodes, start))
         .collect();
+    validate_segments(glyph_name, &segs)?;
     let num_segs = segs[0].len();
     if group.len() > 1 && has_mixed_quadratic(&segs) {
         for mc in group {
@@ -118,12 +128,38 @@ pub(super) fn convert_contour_group(
     Ok(())
 }
 
+fn validate_segments(glyph_name: &str, segs: &[Vec<Segment>]) -> Result<()> {
+    for seg in segs.iter().flatten() {
+        match seg.kind {
+            BaseNodeKind::Line if !seg.offs.is_empty() => {
+                return Err(Error::Parse(format!(
+                    "invalid path in '{glyph_name}': line segment has {} off-curve point(s)",
+                    seg.offs.len()
+                )));
+            }
+            BaseNodeKind::Curve if seg.offs.len() > 2 => {
+                return Err(Error::Parse(format!(
+                    "invalid path in '{glyph_name}': curve segment has {} off-curve points \
+                     (expected at most 2)",
+                    seg.offs.len()
+                )));
+            }
+            BaseNodeKind::OffCurve => {
+                return Err(Error::Parse(format!(
+                    "invalid path in '{glyph_name}': unexpected off-curve segment endpoint"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn has_mixed_quadratic(segs: &[Vec<Segment>]) -> bool {
     let (first, rest) = (&segs[0], &segs[1..]);
     (0..first.len()).any(|si| {
-        let is_qcurve = first[si].kind == BaseNodeKind::QCurve;
-        rest.iter()
-            .any(|s| (s[si].kind == BaseNodeKind::QCurve) != is_qcurve)
+        let is_qcurve = first[si].is_quadratic();
+        rest.iter().any(|s| s[si].is_quadratic() != is_qcurve)
     })
 }
 
@@ -260,7 +296,7 @@ fn decide_segment_column(
     if segs.iter().all(|s| s[seg_idx].kind == BaseNodeKind::Line) {
         return SegmentDecision::Line;
     }
-    if segs.iter().all(|s| s[seg_idx].kind == BaseNodeKind::QCurve) {
+    if segs.iter().all(|s| s[seg_idx].is_quadratic()) {
         return SegmentDecision::PassthroughQCurve;
     }
     let cubics = segs.iter().map(|s| s[seg_idx].as_cubic());

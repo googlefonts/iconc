@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 
 /// Filesystem abstraction for reading sources/configs and writing compiled fonts.
 ///
-/// Implementations must be `Send + Sync` because glyph loading, config loading, font compilation,
-/// and verification execute concurrently across worker threads.
+/// Implementations must be `Send + Sync` because `.glyphspackage` glyph files are read
+/// concurrently across worker threads (config loading is sequential, and there is no separate
+/// verification step).
 ///
 /// Write methods (`write`, `create_dir_all`) default to returning [`io::ErrorKind::Unsupported`]
 /// so read-only / in-memory streaming providers only need to implement the four read operations.
