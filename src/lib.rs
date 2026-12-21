@@ -13,7 +13,6 @@ pub(crate) mod compiler;
 pub(crate) mod error;
 pub(crate) mod features;
 pub(crate) mod fileio;
-pub(crate) mod glyphs_loader;
 pub(crate) mod ir_source;
 pub(crate) mod manifest;
 pub(crate) mod nam;

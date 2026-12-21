@@ -398,11 +398,12 @@ fn prepare_target_job(target: FontTargetSpec, ctx: &TargetPrepContext<'_>) -> Re
         fea_content: features_fea,
     })?;
 
+    let add_nonhinting_prep = ir_source.uses_default_gasp();
     Ok(CompiledJob {
         label,
         output_path,
         emit_base,
-        add_nonhinting_prep: !crate::ir_source::metadata::has_effective_gasp(ctx.source),
+        add_nonhinting_prep,
         is_full_axis,
         ir_source,
         clones,

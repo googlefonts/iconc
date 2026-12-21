@@ -6,7 +6,6 @@ use crate::pipeline::CloneTargetSpec;
 use font_types::{NameId, Tag};
 use read_fonts::tables::name::{Encoding, MacRomanMapping};
 use read_fonts::{FontRef, TableProvider};
-use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::path::Path;
 use write_fonts::FontBuilder;
@@ -269,15 +268,12 @@ fn prefix_empty_postscript_family(raw: &str, old_ps: &str, new_ps: &str) -> Opti
         .then(|| format!("{new_ps}{raw}"))
 }
 
-/// Matches `fontir`'s `normalize_for_postscript(..., false)`: keeps printable ASCII `0x21..=0x7E`
-/// excluding whitespace and PostScript delimiters `[](){}<>/%`.
-pub(crate) fn normalize_for_postscript(s: &str) -> Cow<'_, str> {
-    let is_valid = |c: char| c.is_ascii_graphic() && !"[](){}<>/%".contains(c);
-    if s.chars().all(is_valid) {
-        Cow::Borrowed(s)
-    } else {
-        Cow::Owned(s.chars().filter(|&c| is_valid(c)).collect())
-    }
+/// Delegates to [`fontir::ir::normalize_for_postscript`] (`allow_spaces = false`): keeps
+/// printable ASCII `0x21..=0x7E` excluding whitespace and PostScript delimiters `[](){}<>/%`.
+pub(crate) fn normalize_for_postscript(s: &str) -> String {
+    let mut out = s.to_owned();
+    fontir::ir::normalize_for_postscript(&mut out, false);
+    out
 }
 
 fn is_pure_family_name_id(id: NameId) -> bool {

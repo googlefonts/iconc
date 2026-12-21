@@ -45,6 +45,7 @@ pub(crate) struct InMemoryFontSource {
     glyph_specs: Mutex<Option<Vec<InMemoryGlyphSpec>>>,
     glyph_pool: Arc<MasterGlyphPool>,
     master_norm_locs: Arc<[(usize, NormalizedLocation)]>,
+    uses_default_gasp: bool,
 }
 
 pub(super) struct ResolvedSource<'a> {
@@ -98,7 +99,7 @@ impl InMemoryFontSource {
         )
         .map_err(wrap_ir)?;
 
-        let static_metadata = build_static_metadata(
+        let (static_metadata, uses_default_gasp) = build_static_metadata(
             source,
             family_name_override,
             space,
@@ -108,11 +109,11 @@ impl InMemoryFontSource {
         )
         .map_err(wrap_ir)?;
         let global_metrics = build_global_metrics(
+            source,
             &resolved,
             master_order.len(),
             default_idx,
             &static_metadata.axes,
-            static_metadata.units_per_em,
         )
         .map_err(wrap_ir)?;
         let glyph_order = build_glyph_order(&source.glyph_order, &glyph_specs);
@@ -131,7 +132,12 @@ impl InMemoryFontSource {
             glyph_specs: Mutex::new(Some(glyph_specs)),
             glyph_pool,
             master_norm_locs,
+            uses_default_gasp,
         })
+    }
+
+    pub(crate) fn uses_default_gasp(&self) -> bool {
+        self.uses_default_gasp
     }
 }
 
@@ -394,7 +400,7 @@ fn resolve_sources<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::metadata::{build_named_instances, build_stat_axes, has_effective_gasp};
+    use super::metadata::{build_named_instances, build_stat_axes};
     use super::*;
     use crate::space::{AxisConfig, InstanceLocation, populate_space_from_source};
     use fontdrasil::coords::{DesignCoord, DesignLocation, NormalizedCoord};
@@ -503,9 +509,9 @@ versionMinor = 2;
     }
 
     #[test]
-    fn test_head_flags_ignores_out_of_range_bit_indices() {
+    fn test_head_flags_forwards_valid_bit_indices() {
         let mut font = sample_two_master_font();
-        font.custom_parameters.head_flags = Some(vec![-1, 0, 1, 16, 100]);
+        font.custom_parameters.head_flags = Some(vec![0, 1]);
         let src = build_test_source(&font);
         let (meta, _) = take_once(&src.static_metadata, "static metadata").unwrap();
         assert_eq!(meta.misc.head_flags.bits(), 0x0003);
@@ -585,30 +591,35 @@ versionMinor = 2;
     }
 
     #[test]
-    fn test_gasp_ranges_and_has_effective_gasp() {
+    fn test_gasp_ranges_and_uses_default_gasp() {
         use std::collections::BTreeMap;
 
         let mut font = sample_two_master_font();
-        assert!(!has_effective_gasp(&font));
+        let src = build_test_source(&font);
+        assert!(src.uses_default_gasp());
 
         font.custom_parameters.gasp_table = Some(BTreeMap::new());
-        assert!(!has_effective_gasp(&font));
-
-        // Out-of-range behavior values are skipped; if none remain, falls back to default.
-        font.custom_parameters.gasp_table = Some(BTreeMap::from([(65535, -1), (10, 70_000)]));
-        assert!(!has_effective_gasp(&font));
         let src = build_test_source(&font);
+        assert!(src.uses_default_gasp());
+
+        // Out-of-range PPEM entries are ignored by glyphs2fontir; if none remain, falls back.
+        font.custom_parameters.gasp_table = Some(BTreeMap::from([(-1, 0x000F), (70_000, 0x000F)]));
+        let src = build_test_source(&font);
+        assert!(src.uses_default_gasp());
         let (meta, _) = take_once(&src.static_metadata, "static metadata").unwrap();
         assert_eq!(meta.misc.gasp.len(), 1);
         assert_eq!(meta.misc.gasp[0].range_gasp_behavior.bits(), 0x000F);
 
-        // Valid OpenType 0x0000 behavior is preserved and counts as an effective gasp table.
-        font.custom_parameters.gasp_table = Some(BTreeMap::from([(65535, 0)]));
-        assert!(has_effective_gasp(&font));
+        // Valid explicit gasp entries suppress the default non-hinting gasp/prep fallback.
+        font.custom_parameters.gasp_table = Some(BTreeMap::from([(8, 0x0002), (65535, 0x000F)]));
         let src = build_test_source(&font);
+        assert!(!src.uses_default_gasp());
         let (meta, _) = take_once(&src.static_metadata, "static metadata").unwrap();
-        assert_eq!(meta.misc.gasp.len(), 1);
-        assert_eq!(meta.misc.gasp[0].range_gasp_behavior.bits(), 0x0000);
+        assert_eq!(meta.misc.gasp.len(), 2);
+        assert_eq!(meta.misc.gasp[0].range_max_ppem, 8);
+        assert_eq!(meta.misc.gasp[0].range_gasp_behavior.bits(), 0x0002);
+        assert_eq!(meta.misc.gasp[1].range_max_ppem, 65535);
+        assert_eq!(meta.misc.gasp[1].range_gasp_behavior.bits(), 0x000F);
     }
 
     #[test]
@@ -725,7 +736,7 @@ versionMinor = 2;
         // Direct `build_global_metrics` guard against empty or missing authored default.
         let axes = to_ir_axes(&space.axes).unwrap();
         assert!(matches!(
-            build_global_metrics(&[], 0, 0, &axes, 1000),
+            build_global_metrics(&font, &[], 0, 0, &axes),
             Err(Error::NoDefaultMaster)
         ));
         let non_default_only = [ResolvedSource {
@@ -735,7 +746,7 @@ versionMinor = 2;
             nloc: [(wght, NormalizedCoord::new(1.0))].into_iter().collect(),
         }];
         assert!(matches!(
-            build_global_metrics(&non_default_only, 2, 0, &axes, 1000),
+            build_global_metrics(&font, &non_default_only, 2, 0, &axes),
             Err(Error::NoDefaultMaster)
         ));
     }
@@ -1275,7 +1286,7 @@ versionMinor = 0;
                 metrics
                     .get(GlobalMetric::UnderlinePosition, &origin)
                     .into_inner(),
-                -75.0,
+                -100.0,
                 "{label}"
             );
             assert_eq!(

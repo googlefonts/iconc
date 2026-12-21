@@ -3,8 +3,7 @@
 use crate::CodepointsLoader;
 use crate::error::{Error, Result};
 use crate::features::LigatureConfig;
-use crate::fileio::{FileProvider, StdFileProvider};
-use crate::glyphs_loader::load_glyphs_font_with;
+use crate::fileio::{FileProvider, StdFileProvider, load_glyphs_font_with};
 use crate::ir_source::InMemoryGlyphSpec;
 use crate::manifest::{
     SourceConfig, TargetConfig, is_blank_path, project_glyphs, resolve_target_projection,

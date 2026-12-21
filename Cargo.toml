@@ -26,16 +26,29 @@ fontc = { version = "2.0.1", default-features = false, features = ["rayon"] }
 fontdrasil = "2.0.0"
 fontir = "2.0.0"
 glyphs-reader = "2.0.0"
+glyphs2fontir = "2.0.0"
 indexmap = { version = "2.0", features = ["serde"] }
 kurbo = "0.13.0"
 log = "0.4"
 rayon = "1.6"
-read-fonts = "0.46.0"
+read-fonts = "0.47.0"
 regex = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-write-fonts = { version = "0.55.0", features = ["read", "tables"] }
+write-fonts = { version = "0.56.0", features = ["read", "tables"] }
 
 [dev-dependencies]
 tempfile = "3.3"
+
+# Temporary override pointing at merged googlefonts/fontc PRs #2360 and #2361
+# until the next crates.io release is published.
+[patch.crates-io]
+fontbe = { git = "https://github.com/googlefonts/fontc", rev = "8c62c87d7f5fda4dc6956b0ebb2c6013fb5079ea" }
+fontc = { git = "https://github.com/googlefonts/fontc", rev = "8c62c87d7f5fda4dc6956b0ebb2c6013fb5079ea" }
+fontdrasil = { git = "https://github.com/googlefonts/fontc", rev = "8c62c87d7f5fda4dc6956b0ebb2c6013fb5079ea" }
+fontir = { git = "https://github.com/googlefonts/fontc", rev = "8c62c87d7f5fda4dc6956b0ebb2c6013fb5079ea" }
+fontra2fontir = { git = "https://github.com/googlefonts/fontc", rev = "8c62c87d7f5fda4dc6956b0ebb2c6013fb5079ea" }
+glyphs-reader = { git = "https://github.com/googlefonts/fontc", rev = "8c62c87d7f5fda4dc6956b0ebb2c6013fb5079ea" }
+glyphs2fontir = { git = "https://github.com/googlefonts/fontc", rev = "8c62c87d7f5fda4dc6956b0ebb2c6013fb5079ea" }
+ufo2fontir = { git = "https://github.com/googlefonts/fontc", rev = "8c62c87d7f5fda4dc6956b0ebb2c6013fb5079ea" }
