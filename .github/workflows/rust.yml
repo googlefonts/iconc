@@ -58,7 +58,7 @@ jobs:
         run: cargo clippy --all-targets --no-default-features -- -D warnings
 
   test:
-    name: Tests & example
+    name: Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -76,16 +76,3 @@ jobs:
 
       - name: Doctests
         run: cargo test --doc --all-features
-
-      - name: Build example font
-        run: cargo run --bin iconc -- example/iconc_example.json -o "${RUNNER_TEMP}/iconc_example_out"
-
-  scripts:
-    name: Shell script syntax
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - name: Check bash syntax
-        run: bash -n precommit.sh resources/scripts/*.sh

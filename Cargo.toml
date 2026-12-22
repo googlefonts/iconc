@@ -6,36 +6,46 @@ description = "In-memory Rust variable icon font compiler built on fontc."
 license = "Apache-2.0"
 repository = "https://github.com/googlefonts/iconc"
 
-[lib]
-name = "iconc"
-path = "src/lib.rs"
-
 [[bin]]
 name = "iconc"
-path = "src/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "cli"
 required-features = ["cli"]
 
 [features]
 default = ["cli"]
-cli = ["dep:clap"]
+cli = ["dep:clap", "dep:env_logger"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"], optional = true }
-font-types = "0.12.7"
+env_logger = { version = "0.11", optional = true }
 fontc = { version = "2.0.1", default-features = false, features = ["rayon"] }
 fontdrasil = "2.0.0"
 fontir = "2.0.0"
 glyphs-reader = "2.0.0"
+glyphs2fontir = "2.0.0"
 indexmap = { version = "2.0", features = ["serde"] }
 kurbo = "0.13.0"
 log = "0.4"
 rayon = "1.6"
-read-fonts = "0.46.0"
-regex = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-write-fonts = { version = "0.55.0", features = ["read", "tables"] }
+write-fonts = { version = "0.56.0", features = ["read", "serde"] }
 
 [dev-dependencies]
-tempfile = "3.3"
+skrifa = "0.50.0"
+
+# Temporary override pointing at merged googlefonts/fontc PRs #2360 and #2361
+# until the next crates.io release is published.
+[patch.crates-io]
+fontbe = { git = "https://github.com/googlefonts/fontc", rev = "8c62c87d7f5fda4dc6956b0ebb2c6013fb5079ea" }
+fontc = { git = "https://github.com/googlefonts/fontc", rev = "8c62c87d7f5fda4dc6956b0ebb2c6013fb5079ea" }
+fontdrasil = { git = "https://github.com/googlefonts/fontc", rev = "8c62c87d7f5fda4dc6956b0ebb2c6013fb5079ea" }
+fontir = { git = "https://github.com/googlefonts/fontc", rev = "8c62c87d7f5fda4dc6956b0ebb2c6013fb5079ea" }
+fontra2fontir = { git = "https://github.com/googlefonts/fontc", rev = "8c62c87d7f5fda4dc6956b0ebb2c6013fb5079ea" }
+glyphs-reader = { git = "https://github.com/googlefonts/fontc", rev = "8c62c87d7f5fda4dc6956b0ebb2c6013fb5079ea" }
+glyphs2fontir = { git = "https://github.com/googlefonts/fontc", rev = "8c62c87d7f5fda4dc6956b0ebb2c6013fb5079ea" }
+ufo2fontir = { git = "https://github.com/googlefonts/fontc", rev = "8c62c87d7f5fda4dc6956b0ebb2c6013fb5079ea" }

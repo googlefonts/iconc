@@ -12,6 +12,11 @@ name = "Use Typo Metrics";
 value = 1;
 },
 {
+name = fsType;
+value = (
+);
+},
+{
 name = "meta Table";
 value = (
 {
