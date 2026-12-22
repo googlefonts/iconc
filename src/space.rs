@@ -238,6 +238,11 @@ fn validate_axis_config(axis: &AxisConfig) -> Result<()> {
             axis.tag, axis.min, axis.default, axis.max
         )));
     }
+    validate_stat_labels(axis)?;
+    validate_axis_map(axis)
+}
+
+fn validate_stat_labels(axis: &AxisConfig) -> Result<()> {
     for label in &axis.stat {
         if label.name.trim().is_empty() {
             return Err(Error::InvalidConfig(format!(
@@ -260,6 +265,10 @@ fn validate_axis_config(axis: &AxisConfig) -> Result<()> {
             )));
         }
     }
+    Ok(())
+}
+
+fn validate_axis_map(axis: &AxisConfig) -> Result<()> {
     if axis.map.is_empty() {
         return Ok(());
     }
@@ -371,8 +380,7 @@ pub(crate) fn parse_axis_mappings(raw: &[AxisMappingConfig]) -> Result<Vec<Space
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("Synth_{idx}"));
+                .map_or_else(|| format!("Synth_{idx}"), str::to_owned);
             Ok(SpaceMapping {
                 name,
                 input,
@@ -642,6 +650,11 @@ fn parse_tag_coords(raw: &IndexMap<String, f64>) -> Result<DesignLocation> {
                     "Duplicate axis tag '{k}' in axis mapping"
                 )));
             }
+            if !v.is_finite() {
+                return Err(Error::InvalidConfig(format!(
+                    "Axis mapping coordinate for '{k}' must be a finite number"
+                )));
+            }
             Ok((tag, DesignCoord::new(v)))
         })
         .collect()
@@ -732,16 +745,15 @@ fn resolve_source_axes(
                     src_axis.tag
                 )));
             }
-            let axis = match configured
+            let axis = if let Some(pos) = configured
                 .iter()
                 .position(|a| Tag::from_str(&a.tag).ok() == Some(src_tag))
             {
-                Some(pos) => configured.remove(pos),
-                None => {
-                    let inferred = infer_axis_from_masters(src_axis, &source.masters, axis_idx);
-                    validate_axis_config(&inferred)?;
-                    inferred
-                }
+                configured.remove(pos)
+            } else {
+                let inferred = infer_axis_from_masters(src_axis, &source.masters, axis_idx);
+                validate_axis_config(&inferred)?;
+                inferred
             };
             Ok((axis, src_tag))
         })

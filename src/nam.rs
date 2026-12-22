@@ -67,6 +67,9 @@ impl CodepointMap {
     /// Validates `cp` as a Unicode scalar value (rejecting surrogates and values above
     /// `U+10FFFF`), skips single-character ASCII glyph names, normalizes leading digits (`10k` ->
     /// `_10k`), and inserts `cp` in sorted, deduplicated order.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidConfig`] if `cp` is not a valid Unicode scalar value.
     pub fn insert(&mut self, raw_name: &str, cp: u32) -> Result<()> {
         if char::from_u32(cp).is_none() {
             return Err(Error::InvalidConfig(format!(
@@ -78,6 +81,10 @@ impl CodepointMap {
     }
 
     /// Loads a `.nam` codepoints file using `files`.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`] if reading `path` fails, or [`Error::Parse`] if the file contains
+    /// malformed entries or invalid Unicode scalar values.
     pub fn load_nam(path: &Path, files: &dyn FileProvider) -> Result<Self> {
         let content = files.read_to_string(path).map_err(|e| Error::io(path, e))?;
         Self::parse_nam(&content, path)
@@ -85,6 +92,9 @@ impl CodepointMap {
 
     /// Parses a standard `.nam` namelist (`0xE88A home` or `U+E88A home`, ignoring `#` and `%%`
     /// comment lines, single-character ASCII glyph names, and optional trailing comments).
+    ///
+    /// # Errors
+    /// Returns [`Error::Parse`] if any non-comment line is incomplete or has an invalid codepoint.
     pub fn parse_nam(content: &str, source: &Path) -> Result<Self> {
         let estimated_entries = content.bytes().filter(|&b| b == b'\n').count();
         content.lines().enumerate().try_fold(

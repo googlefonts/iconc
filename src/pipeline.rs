@@ -115,7 +115,7 @@ struct CompiledJob {
 /// calling thread** as soon as each font finishes compiling so buffers can be streamed immediately
 /// without holding every compiled `.ttf` in memory at once.
 pub(crate) fn compile_plan_streaming<F>(
-    source: &Font,
+    source: Font,
     plan: BuildPlan,
     curve_mode: CurveMode,
     on_font: F,
@@ -136,7 +136,7 @@ where
         auto_rules,
         targets,
     } = plan;
-    let master_order = populate_space_from_source(&mut space, source)?;
+    let master_order = populate_space_from_source(&mut space, &source)?;
     if !auto_rules.is_empty() {
         let parsed_auto: Vec<SpaceRule> = auto_rules
             .iter()
@@ -156,7 +156,7 @@ where
 
     let t_pool = Instant::now();
     let loaded = load_and_synthesize_master_pool(
-        source,
+        &source,
         &space,
         &master_order,
         num_authored,
@@ -182,7 +182,7 @@ where
 
     let t_prep = Instant::now();
     let prep_ctx = TargetPrepContext {
-        source,
+        source: &source,
         base_space: &space,
         ligatures: ligatures.as_ref(),
         raw_codepoints: raw_codepoints.as_deref(),
@@ -203,6 +203,7 @@ where
             t_prep.elapsed().as_secs_f64(),
         ),
     );
+    drop(source);
     drop(raw_codepoints);
     drop(loaded);
 
@@ -335,46 +336,13 @@ fn prepare_target_job(target: FontTargetSpec, ctx: &TargetPrepContext<'_>) -> Re
         }
     }
 
-    let features_fea = match ctx.ligatures {
-        Some(cfg) => {
-            let excluded: HashSet<&str> = excluded_glyphs.iter().map(String::as_str).collect();
-            if defer_alias_merge
-                && !cfg.aliases.is_empty()
-                && let Some(base) = ctx.raw_codepoints
-            {
-                let (merged, removed) = merge_target_aliases(
-                    base,
-                    cfg,
-                    &excluded,
-                    exclude_regex.as_ref(),
-                    glyphs
-                        .iter()
-                        .filter(|g| g.export)
-                        .map(|g| g.glyph_name.as_str()),
-                );
-                if !removed.is_empty() {
-                    for spec in glyphs.iter_mut().filter(|g| g.export) {
-                        let source_name = ctx.source.glyph_order[spec.orig_glyph_idx].as_str();
-                        spec.codepoints = resolve_target_codepoints(
-                            spec.glyph_name.as_str(),
-                            source_name,
-                            ctx.source,
-                            Some(base),
-                            Some(&merged),
-                            Some(&removed),
-                        );
-                    }
-                }
-            }
-            let exported: Vec<&str> = glyphs
-                .iter()
-                .filter(|g| g.export)
-                .map(|g| g.glyph_name.as_str())
-                .collect();
-            generate_ligatures_fea(&exported, cfg, &excluded, exclude_regex.as_ref())
-        }
-        None => String::new(),
-    };
+    let features_fea = build_target_ligatures_fea(
+        ctx,
+        &mut glyphs,
+        defer_alias_merge,
+        &excluded_glyphs,
+        exclude_regex.as_ref(),
+    );
 
     validate_surviving_rule_axes(&target_space.rules, &target_space.axes)?;
 
@@ -400,6 +368,53 @@ fn prepare_target_job(target: FontTargetSpec, ctx: &TargetPrepContext<'_>) -> Re
         ir_source,
         clones,
     })
+}
+
+fn build_target_ligatures_fea(
+    ctx: &TargetPrepContext<'_>,
+    glyphs: &mut [InMemoryGlyphSpec],
+    defer_alias_merge: bool,
+    excluded_glyphs: &HashSet<String>,
+    exclude_regex: Option<&RegexSet>,
+) -> String {
+    let Some(cfg) = ctx.ligatures else {
+        return String::new();
+    };
+    let excluded: HashSet<&str> = excluded_glyphs.iter().map(String::as_str).collect();
+    if defer_alias_merge
+        && !cfg.aliases.is_empty()
+        && let Some(base) = ctx.raw_codepoints
+    {
+        let (merged, removed) = merge_target_aliases(
+            base,
+            cfg,
+            &excluded,
+            exclude_regex,
+            glyphs
+                .iter()
+                .filter(|g| g.export)
+                .map(|g| g.glyph_name.as_str()),
+        );
+        if !removed.is_empty() {
+            for spec in glyphs.iter_mut().filter(|g| g.export) {
+                let source_name = ctx.source.glyph_order[spec.orig_glyph_idx].as_str();
+                spec.codepoints = resolve_target_codepoints(
+                    spec.glyph_name.as_str(),
+                    source_name,
+                    ctx.source,
+                    Some(base),
+                    Some(&merged),
+                    Some(&removed),
+                );
+            }
+        }
+    }
+    let exported: Vec<&str> = glyphs
+        .iter()
+        .filter(|g| g.export)
+        .map(|g| g.glyph_name.as_str())
+        .collect();
+    generate_ligatures_fea(&exported, cfg, &excluded, exclude_regex)
 }
 
 fn resolve_target_rules(
@@ -532,7 +547,7 @@ where
 
     if concurrency == 1 {
         for job in jobs {
-            for font in run_single_job(job, t_total)? {
+            for font in run_job_catching_panic(job, t_total)? {
                 on_font(font)?;
             }
         }
@@ -562,7 +577,7 @@ where
                         let Some(job) = queue_ref.lock().ok().and_then(|mut g| g.next()) else {
                             break;
                         };
-                        match run_single_job(job, t_total) {
+                        match run_job_catching_panic(job, t_total) {
                             Ok(fonts) => {
                                 for font in fonts {
                                     if cancelled_ref.load(Ordering::Acquire)
@@ -596,10 +611,31 @@ where
 
         stream_result?;
         if let Some(payload) = first_panic {
-            std::panic::resume_unwind(payload);
+            return Err(Error::Panic(panic_payload_message(payload.as_ref())));
         }
         Ok(())
     })
+}
+
+fn run_job_catching_panic(job: CompiledJob, t_total: &Instant) -> Result<Vec<BuiltFont>> {
+    catch_job_panic(|| run_single_job(job, t_total))
+}
+
+fn catch_job_panic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(payload) => Err(Error::Panic(panic_payload_message(payload.as_ref()))),
+    }
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(&s) = payload.downcast_ref::<&str>() {
+        s.to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
 }
 
 fn run_single_job(job: CompiledJob, t_total: &Instant) -> Result<Vec<BuiltFont>> {
@@ -639,13 +675,15 @@ fn run_single_job(job: CompiledJob, t_total: &Instant) -> Result<Vec<BuiltFont>>
         .unwrap_or(&label);
     let log_label = primary.map_or(label.as_str(), |f| f.label.as_str());
     let base_bytes = primary.map_or(raw_bytes.len(), |f| f.bytes.len());
+    let tenths_mb = base_bytes.saturating_mul(10).saturating_add(524_288) / 1_048_576;
     log_step(
         t_total,
         log_label,
         &format!(
-            "Built {} ({:.1} MB) — fontc={:.2}s, post={:.3}s",
+            "Built {} ({}.{} MB) — fontc={:.2}s, post={:.3}s",
             fname,
-            base_bytes as f64 / (1024.0 * 1024.0),
+            tenths_mb / 10,
+            tenths_mb % 10,
             fontc_secs,
             post_secs,
         ),
@@ -813,5 +851,14 @@ mod tests {
             substitutions: IndexMap::from([("bold".to_owned(), None)]),
         }];
         assert!(resolve_target_rules(&mut bad_space, &bad_auto, &glyphs, &[]).is_err());
+    }
+
+    #[test]
+    fn test_catch_job_panic_returns_error_instead_of_unwinding() {
+        let str_err = catch_job_panic::<()>(|| panic!("boom")).expect_err("str panic");
+        assert!(matches!(str_err, Error::Panic(ref m) if m == "boom"));
+
+        let owned_err = catch_job_panic::<()>(|| panic!("code {}", 42)).expect_err("String panic");
+        assert!(matches!(owned_err, Error::Panic(ref m) if m == "code 42"));
     }
 }

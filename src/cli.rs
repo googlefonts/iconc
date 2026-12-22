@@ -5,6 +5,7 @@
 use clap::Parser;
 use iconc::{CompileOptions, Compiler, CurveMode, Error, FileProvider, Result};
 use log::{Level, LevelFilter, Log, Metadata, Record};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -90,11 +91,14 @@ impl CliArgs {
         let started = Instant::now();
         match self.execute(files, codepoints_loader) {
             Ok(built_ttfs) => {
-                print_build_summary(&built_ttfs, started.elapsed());
+                if let Err(err) = print_build_summary(&built_ttfs, started.elapsed()) {
+                    write_stderr(&format!("ERROR: {err}"));
+                    return ExitCode::FAILURE;
+                }
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("ERROR: {err}");
+                write_stderr(&format!("ERROR: {err}"));
                 ExitCode::FAILURE
             }
         }
@@ -106,18 +110,28 @@ impl CliArgs {
             .list_targets()
         {
             Ok(targets) => {
+                let mut stdout = io::stdout().lock();
                 for t in targets {
-                    match t.clone_of {
+                    let res = match t.clone_of {
                         Some(base) => {
-                            println!("{} -> {} (clone_of: {base})", t.id, t.output.display());
+                            writeln!(
+                                stdout,
+                                "{} -> {} (clone_of: {base})",
+                                t.id,
+                                t.output.display()
+                            )
                         }
-                        None => println!("{} -> {}", t.id, t.output.display()),
+                        None => writeln!(stdout, "{} -> {}", t.id, t.output.display()),
+                    };
+                    if let Err(err) = ignore_broken_pipe(res) {
+                        write_stderr(&format!("ERROR: {err}"));
+                        return ExitCode::FAILURE;
                     }
                 }
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("ERROR: {err}");
+                write_stderr(&format!("ERROR: {err}"));
                 ExitCode::FAILURE
             }
         }
@@ -130,9 +144,9 @@ impl CliArgs {
                 .num_threads(num_threads)
                 .build_global()
         {
-            eprintln!(
+            write_stderr(&format!(
                 "Warning: could not initialize Rayon thread pool with {num_threads} threads: {err}"
-            );
+            ));
         }
     }
 
@@ -196,18 +210,37 @@ fn is_blank_path(path: &Path) -> bool {
     path.to_str().is_some_and(|s| s.trim().is_empty())
 }
 
-fn print_build_summary(built_ttfs: &[PathBuf], elapsed: Duration) {
+fn ignore_broken_pipe(res: io::Result<()>) -> io::Result<()> {
+    match res {
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
+}
+
+fn write_stderr(msg: &str) {
+    #[cfg(test)]
+    eprintln!("{msg}");
+    #[cfg(not(test))]
+    {
+        let _ = writeln!(io::stderr().lock(), "{msg}");
+    }
+}
+
+fn print_build_summary(built_ttfs: &[PathBuf], elapsed: Duration) -> io::Result<()> {
     let total_secs = elapsed.as_secs();
-    println!(
+    let mut stdout = io::stdout().lock();
+    ignore_broken_pipe(writeln!(
+        stdout,
         "Built {} font(s) in {}m {}s ({:.2}s):",
         built_ttfs.len(),
         total_secs / 60,
         total_secs % 60,
         elapsed.as_secs_f64()
-    );
+    ))?;
     for path in built_ttfs {
-        println!("  - {}", path.display());
+        ignore_broken_pipe(writeln!(stdout, "  - {}", path.display()))?;
     }
+    Ok(())
 }
 
 struct StderrLogger;
@@ -222,6 +255,7 @@ impl Log for StderrLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
+        #[cfg(test)]
         if record.level() == Level::Info {
             eprintln!("{}", record.args());
         } else {
@@ -231,6 +265,21 @@ impl Log for StderrLogger {
                 record.target(),
                 record.args()
             );
+        }
+        #[cfg(not(test))]
+        {
+            let mut stderr = io::stderr().lock();
+            if record.level() == Level::Info {
+                let _ = writeln!(stderr, "{}", record.args());
+            } else {
+                let _ = writeln!(
+                    stderr,
+                    "[{}] {}: {}",
+                    record.level(),
+                    record.target(),
+                    record.args()
+                );
+            }
         }
     }
 

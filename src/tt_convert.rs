@@ -127,7 +127,7 @@ pub(crate) fn convert_glyph_masters(
     // Already TrueType: quadratic curves and no cubics. Its already-converted points must not be
     // re-rounded; everything else (cubic or lines only) gets Apply Rounding.
     let round = curve_kind != CurveKind::Quadratic;
-    let upem_scale = (source.units_per_em as f64 / REF_UPEM).max(f64::EPSILON);
+    let upem_scale = (f64::from(source.units_per_em) / REF_UPEM).max(f64::EPSILON);
 
     let flat: Vec<Option<FlattenedMaster<'_>>> = master_indices
         .iter()
@@ -330,7 +330,7 @@ fn flatten_master<'a>(
     flatten_layer_into(font, glyph, layer, master_idx, 0, round, &mut contours)?;
     Ok(Some(FlattenedMaster {
         width: layer.width.into_inner(),
-        height: layer.vert_width.map(|v| v.into_inner()),
+        height: layer.vert_width.map(Into::into),
         contours,
     }))
 }
@@ -457,12 +457,11 @@ fn round_nodes(nodes: &[Node]) -> Cow<'_, [Node]> {
     Cow::Owned(out)
 }
 
-fn select_ref_nodes<'a>(group: &[MasterContour<'a>]) -> &'a [Node] {
+fn select_ref_nodes<'a>(group: &[MasterContour<'a>]) -> Option<&'a [Node]> {
     group
         .iter()
         .max_by_key(|mc| (mc.nodes.len(), mc.src_master))
-        .expect("contour group must be non-empty")
-        .nodes
+        .map(|mc| mc.nodes)
 }
 
 fn same_structure(a: &[Node], b: &[Node]) -> bool {
@@ -506,7 +505,9 @@ fn preflight_contour_group(
     group: &[MasterContour<'_>],
     contours_out: &mut [Vec<BezPath>],
 ) -> Result<()> {
-    let ref_nodes = select_ref_nodes(group);
+    let Some(ref_nodes) = select_ref_nodes(group) else {
+        return Ok(());
+    };
     let ref_start = start_index(ref_nodes);
     for mc in group {
         let start = if group.len() == 1 || same_structure(mc.nodes, ref_nodes) {

@@ -7,16 +7,14 @@ use fontdrasil::coords::{DesignLocation, NormalizedLocation, UserCoord, UserLoca
 use fontdrasil::types::{Axes, Axis, GlyphName};
 use fontir::error::Error;
 use fontir::ir::{
-    AxisValueLabel, DEFAULT_VENDOR_ID, FEATURE_WRITERS_LIB_KEY, GlobalMetric, GlobalMetrics,
-    GlobalMetricsBuilder, GlyphOrder, NameBuilder, NameKey, NamedInstance, StatAxis,
-    StaticMetadata,
+    AxisValueLabel, DEFAULT_VENDOR_ID, GlobalMetric, GlobalMetrics, GlobalMetricsBuilder,
+    GlyphOrder, NameBuilder, NameKey, NamedInstance, StatAxis, StaticMetadata,
 };
 use glyphs_reader::Font;
 use glyphs2fontir::source::{
     add_name_table_entries, names, populate_master_global_metrics, populate_misc_metadata,
     selection_flags, try_name_id,
 };
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use write_fonts::read::tables::gasp::GaspRangeBehavior;
 use write_fonts::tables::gasp::GaspRange;
@@ -42,7 +40,7 @@ pub(super) fn build_static_metadata(
     resolved: &[ResolvedSource<'_>],
     default_src: &ResolvedSource<'_>,
 ) -> Result<(StaticMetadata, bool), Error> {
-    let italic_angle = default_src.master.italic_angle().map(|v| -v).unwrap_or(0.0);
+    let italic_angle = default_src.master.italic_angle().map_or(0.0, |v| -v);
     let flags = selection_flags(source, default_src.master, None);
     let font_names = build_names(source, family_name_override, default_src, flags);
     let variations = to_ir_variations(&space.rules, &axes)?;
@@ -61,7 +59,7 @@ pub(super) fn build_static_metadata(
         None,
         false,
     )?;
-    let misc_source = sanitized_font_for_misc(source);
+    let misc_source = metadata_shell_for_misc(source);
     populate_misc_metadata(
         &mut static_metadata.misc,
         &misc_source,
@@ -69,11 +67,9 @@ pub(super) fn build_static_metadata(
         None,
         flags,
     )?;
-    // Icon fonts emit custom ligature FEA directly, decompose components in preflight, and
-    // project glyphs/.nam overrides independently of raw source `.uvNNN` entries.
+    // Icon fonts emit custom ligature FEA directly and already decompose components in preflight.
     static_metadata.misc.feature_generation = Some(Vec::new());
     static_metadata.misc.decompose_components = None;
-    static_metadata.misc.unicode_variation_sequences.clear();
     static_metadata.misc.gasp =
         parse_explicit_gasp_ranges(source.custom_parameters.gasp_table.as_ref());
     let uses_default_gasp = static_metadata.misc.gasp.is_empty();
@@ -260,9 +256,10 @@ fn build_names(
         }
     }
 
-    let family = family_name_override
-        .map(str::trim)
-        .unwrap_or_else(|| source.get_default_name("familyNames").unwrap_or_default());
+    let family = family_name_override.map_or_else(
+        || source.get_default_name("familyNames").unwrap_or_default(),
+        str::trim,
+    );
     let subfamily = if flags.contains(SelectionFlags::BOLD | SelectionFlags::ITALIC) {
         "Bold Italic"
     } else if flags.contains(SelectionFlags::BOLD) {
@@ -310,24 +307,27 @@ fn build_names(
     builder.build(vendor_id)
 }
 
-/// Clones `source` only when needed to drop out-of-range `openTypeHeadFlags` bits (avoiding
-/// shift overflow in `glyphs2fontir`) or unused `ufo2ft.featureWriters` userData.
-fn sanitized_font_for_misc(source: &Font) -> Cow<'_, Font> {
-    let bad_head_flags = source
-        .custom_parameters
-        .head_flags
-        .as_deref()
-        .is_some_and(|bits| bits.iter().any(|&b| !(0..16).contains(&b)));
-    let has_feature_writers = source.user_data.contains_key(FEATURE_WRITERS_LIB_KEY);
-    if !bad_head_flags && !has_feature_writers {
-        return Cow::Borrowed(source);
-    }
-    let mut owned = source.clone();
-    if let Some(bits) = &mut owned.custom_parameters.head_flags {
+/// Builds a shallow metadata-only [`Font`] shell for [`populate_misc_metadata`].
+///
+/// Leaving `glyphs`, `glyph_order`, `masters`, and `user_data` empty avoids cloning thousands of
+/// glyphs, avoids scanning them for unused UVS entries, ignores unused `ufo2ft.featureWriters`
+/// userData, strips out-of-range `openTypeHeadFlags` bits (preventing shift overflow in
+/// `glyphs2fontir`), and suppresses duplicate `gasp_table` warnings (parsed strictly below).
+fn metadata_shell_for_misc(source: &Font) -> Font {
+    let mut custom_parameters = source.custom_parameters.clone();
+    if let Some(bits) = &mut custom_parameters.head_flags {
         bits.retain(|&b| (0..16).contains(&b));
     }
-    owned.user_data.remove(FEATURE_WRITERS_LIB_KEY);
-    Cow::Owned(owned)
+    custom_parameters.gasp_table = None;
+    Font {
+        custom_parameters,
+        version_major: source.version_major,
+        version_minor: source.version_minor,
+        date: source.date.clone(),
+        all_names: source.all_names.clone(),
+        instances: source.instances.clone(),
+        ..Font::default()
+    }
 }
 
 /// Parses explicit `gasp Table` entries strictly (preserving valid `0x0000` and rejecting

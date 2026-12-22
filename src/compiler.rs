@@ -6,7 +6,7 @@ use crate::features::LigatureConfig;
 use crate::fileio::{FileProvider, StdFileProvider, load_glyphs_font_with};
 use crate::ir_source::InMemoryGlyphSpec;
 use crate::manifest::{
-    SourceConfig, TargetConfig, is_blank_path, project_glyphs, resolve_target_projection,
+    SourceConfig, TargetConfig, compile_projection, is_blank_path, resolve_target_projection,
 };
 use crate::nam::{CodepointMap, is_alias_excluded};
 use crate::pipeline::{self, BuildPlan, CloneTargetSpec, FontTargetSpec};
@@ -86,10 +86,11 @@ pub struct Compiler<'a> {
 
 impl<'a> Compiler<'a> {
     /// Creates a compiler for `inputs` using [`StdFileProvider`] and default [`CompileOptions`].
-    pub fn new(inputs: impl IntoIterator<Item = PathBuf>) -> Self {
+    #[must_use]
+    pub fn new(inputs: impl IntoIterator<Item = impl Into<PathBuf>>) -> Self {
         static DEFAULT_FILES: StdFileProvider = StdFileProvider;
         Self {
-            inputs: inputs.into_iter().collect(),
+            inputs: inputs.into_iter().map(Into::into).collect(),
             options: CompileOptions::default(),
             files: &DEFAULT_FILES,
             codepoints_loader: None,
@@ -97,17 +98,20 @@ impl<'a> Compiler<'a> {
     }
 
     /// Applies runtime overrides (`targets`, `source`, `codepoints`, `curve_mode`, etc.).
+    #[must_use]
     pub fn with_options(self, options: CompileOptions) -> Self {
         Self { options, ..self }
     }
 
     /// Overrides the filesystem provider (e.g. a virtual or remote filesystem).
+    #[must_use]
     pub fn with_file_provider(self, files: &'a dyn FileProvider) -> Self {
         Self { files, ..self }
     }
 
     /// Overrides the parser used for manifest or [`CompileOptions::codepoints_path`] files
     /// (defaults to [`CodepointMap::load_nam`]).
+    #[must_use]
     pub fn with_codepoints_loader(self, loader: &'a CodepointsLoader) -> Self {
         Self {
             codepoints_loader: Some(loader),
@@ -116,6 +120,10 @@ impl<'a> Compiler<'a> {
     }
 
     /// Lists all targets declared across the input manifest(s) without loading any font sources.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidConfig`], [`Error::Io`], or [`Error::Json`] if any input manifest
+    /// cannot be read, parsed, or validated.
     pub fn list_targets(&self) -> Result<Vec<TargetInfo>> {
         let manifests = self.load_manifests()?;
         Ok(manifests
@@ -134,6 +142,10 @@ impl<'a> Compiler<'a> {
 
     /// Compiles selected targets purely in memory, streaming each [`BuiltFont`] (with relative
     /// `output_path`) to `on_font` on the calling thread with zero disk writes.
+    ///
+    /// # Errors
+    /// Returns an [`Error`] if manifest/source loading, validation, synthesis, `fontc`
+    /// compilation, post-processing, or `on_font` fails.
     pub fn compile_streaming<F>(&self, on_font: F) -> Result<()>
     where
         F: FnMut(BuiltFont) -> Result<()>,
@@ -143,6 +155,10 @@ impl<'a> Compiler<'a> {
 
     /// Compiles selected targets purely in memory and returns the resulting [`BuiltFont`]s sorted
     /// by `output_path`.
+    ///
+    /// # Errors
+    /// Returns an [`Error`] if manifest/source loading, validation, synthesis, `fontc`
+    /// compilation, or post-processing fails.
     pub fn compile(&self) -> Result<Vec<BuiltFont>> {
         let mut built = Vec::new();
         self.compile_streaming(|font| {
@@ -155,6 +171,10 @@ impl<'a> Compiler<'a> {
 
     /// Compiles selected targets and streams each `.ttf` straight under `output_dir` via the
     /// configured [`FileProvider`], returning the written output paths sorted ascending.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidConfig`] if `output_dir` is blank, [`Error::Io`] if writing output
+    /// files fails, or any compilation error from [`Compiler::compile_streaming`].
     pub fn compile_to_dir(&self, output_dir: &Path) -> Result<Vec<PathBuf>> {
         if is_blank_path(output_dir) {
             return Err(Error::InvalidConfig(
@@ -253,19 +273,112 @@ impl<'a> Compiler<'a> {
         for manifest in matching_manifests {
             let source_path = self.options.source.as_deref().unwrap_or(&manifest.source);
             let source = load_glyphs_font_with(source_path, self.files)?;
-            let plan = build_plan_for_manifest(
+            let plan = self.build_plan_for_manifest(
                 &source,
                 manifest,
                 selected.as_ref(),
-                &self.options,
                 override_codepoints,
                 output_dir,
-                self.files,
-                self.codepoints_loader,
             )?;
-            pipeline::compile_plan_streaming(&source, plan, self.options.curve_mode, &mut on_font)?;
+            pipeline::compile_plan_streaming(source, plan, self.options.curve_mode, &mut on_font)?;
         }
         Ok(())
+    }
+
+    fn build_plan_for_manifest(
+        &self,
+        source: &Font,
+        manifest: &SourceConfig,
+        selected: Option<&HashSet<&str>>,
+        override_codepoints: Option<&Arc<CodepointMap>>,
+        output_dir: Option<&Path>,
+    ) -> Result<BuildPlan> {
+        let manual_rules = manifest
+            .rules
+            .as_ref()
+            .map(|r| parse_manual_rules(&r.manual))
+            .transpose()?
+            .unwrap_or_default();
+        let space = FontSpace {
+            elided_fallback_name: manifest.elided_fallback_name.clone(),
+            axes: manifest.axes.clone(),
+            sources: Vec::new(),
+            instances: Vec::new(),
+            mappings: parse_axis_mappings(&manifest.mappings)?,
+            rules: manual_rules,
+        };
+
+        let mut clones_by_base = collect_clones_by_base(manifest, selected, output_dir);
+        let loaded_codepoints = self.load_manifest_codepoints(manifest, override_codepoints)?;
+        let raw_codepoints_arc = override_codepoints.or(loaded_codepoints.as_ref());
+        let raw_codepoints = raw_codepoints_arc.map(Arc::as_ref);
+        let selected_targets: Vec<(&str, &TargetConfig, bool, Vec<CloneTargetSpec>)> = manifest
+            .targets
+            .iter()
+            .filter(|(_, target)| target.clone_of.is_none())
+            .filter_map(|(id, target)| {
+                let emit_base = selected.is_none_or(|s| s.contains(id.as_str()));
+                let clones = clones_by_base.remove(id.as_str()).unwrap_or_default();
+                (emit_base || !clones.is_empty()).then_some((
+                    id.as_str(),
+                    target,
+                    emit_base,
+                    clones,
+                ))
+            })
+            .collect();
+        let shared_merged_codepoints =
+            build_shared_merged_codepoints(source, manifest, raw_codepoints, &selected_targets);
+        let ctx = TargetPlanContext {
+            source,
+            manifest,
+            raw_codepoints,
+            shared_merged_codepoints: shared_merged_codepoints.as_ref(),
+            output_dir,
+        };
+
+        let targets = selected_targets
+            .into_iter()
+            .map(|(id, target, emit_base, clones)| {
+                ctx.build_target_spec(id, target, emit_base, clones)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let auto_rules = manifest
+            .rules
+            .as_ref()
+            .map(|r| r.auto.clone())
+            .unwrap_or_default();
+        let deferred_codepoints = raw_codepoints_arc
+            .filter(|_| targets.iter().any(|t| t.defer_alias_merge))
+            .cloned();
+
+        Ok(BuildPlan {
+            space,
+            parallel_fonts: self.options.parallel_fonts,
+            ligatures: manifest.ligatures.clone(),
+            raw_codepoints: deferred_codepoints,
+            auto_rules,
+            targets,
+        })
+    }
+
+    fn load_manifest_codepoints(
+        &self,
+        manifest: &SourceConfig,
+        override_codepoints: Option<&Arc<CodepointMap>>,
+    ) -> Result<Option<Arc<CodepointMap>>> {
+        if override_codepoints.is_some() {
+            return Ok(None);
+        }
+        let Some(path) = manifest.codepoints.as_deref() else {
+            return Ok(None);
+        };
+        let map = match self.codepoints_loader {
+            Some(load) => load(path, self.files)?,
+            None => CodepointMap::load_nam(path, self.files)?,
+        };
+        Ok(Some(Arc::new(map)))
     }
 
     fn resolve_selected_targets(
@@ -322,33 +435,12 @@ fn validate_unique_selected_outputs(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_plan_for_manifest(
-    source: &Font,
-    manifest: &SourceConfig,
+fn collect_clones_by_base<'a>(
+    manifest: &'a SourceConfig,
     selected: Option<&HashSet<&str>>,
-    opts: &CompileOptions,
-    override_codepoints: Option<&Arc<CodepointMap>>,
     output_dir: Option<&Path>,
-    files: &dyn FileProvider,
-    codepoints_loader: Option<&CodepointsLoader>,
-) -> Result<BuildPlan> {
-    let manual_rules = manifest
-        .rules
-        .as_ref()
-        .map(|r| parse_manual_rules(&r.manual))
-        .transpose()?
-        .unwrap_or_default();
-    let space = FontSpace {
-        elided_fallback_name: manifest.elided_fallback_name.clone(),
-        axes: manifest.axes.clone(),
-        sources: Vec::new(),
-        instances: Vec::new(),
-        mappings: parse_axis_mappings(&manifest.mappings)?,
-        rules: manual_rules,
-    };
-
-    let mut clones_by_base: HashMap<&str, Vec<CloneTargetSpec>> = HashMap::new();
+) -> HashMap<&'a str, Vec<CloneTargetSpec>> {
+    let mut clones_by_base: HashMap<&'a str, Vec<CloneTargetSpec>> = HashMap::new();
     for (id, target) in &manifest.targets {
         if let Some(base_id) = target.clone_of.as_deref()
             && selected.is_none_or(|s| s.contains(id.as_str()))
@@ -368,30 +460,16 @@ fn build_plan_for_manifest(
                 });
         }
     }
+    clones_by_base
+}
 
-    let loaded_codepoints = if override_codepoints.is_some() {
-        None
-    } else if let Some(p) = manifest.codepoints.as_deref() {
-        Some(Arc::new(match codepoints_loader {
-            Some(load) => load(p, files)?,
-            None => CodepointMap::load_nam(p, files)?,
-        }))
-    } else {
-        None
-    };
-    let raw_codepoints_arc = override_codepoints.or(loaded_codepoints.as_ref());
-    let raw_codepoints = raw_codepoints_arc.map(Arc::as_ref);
-    let selected_targets: Vec<(&str, &TargetConfig, bool, Vec<CloneTargetSpec>)> = manifest
-        .targets
-        .iter()
-        .filter(|(_, target)| target.clone_of.is_none())
-        .filter_map(|(id, target)| {
-            let emit_base = selected.is_none_or(|s| s.contains(id.as_str()));
-            let clones = clones_by_base.remove(id.as_str()).unwrap_or_default();
-            (emit_base || !clones.is_empty()).then_some((id.as_str(), target, emit_base, clones))
-        })
-        .collect();
-    let needs_shared_merged = selected_targets.iter().any(|(_, target, _, _)| {
+fn build_shared_merged_codepoints(
+    source: &Font,
+    manifest: &SourceConfig,
+    raw_codepoints: Option<&CodepointMap>,
+    selected_targets: &[(&str, &TargetConfig, bool, Vec<CloneTargetSpec>)],
+) -> Option<(CodepointMap, HashSet<String>)> {
+    let needs_shared = selected_targets.iter().any(|(_, target, _, _)| {
         let proj = resolve_target_projection(target, &manifest.presets);
         target.drop_axes.is_empty()
             && proj.exclude.is_empty()
@@ -399,52 +477,20 @@ fn build_plan_for_manifest(
             && proj.rename.is_empty()
             && proj.exclude_siblings.is_empty()
     });
-    let shared_merged_codepoints = if needs_shared_merged {
-        raw_codepoints.and_then(|base| {
-            let lig = manifest.ligatures.as_ref()?;
-            if lig.aliases.is_empty() {
-                return None;
-            }
-            let mut merged = base.clone();
-            let removed = merged.merge_aliases(
-                lig.aliases.iter().map(|(a, t)| (a.as_str(), t.as_str())),
-                |t| source.glyphs.contains_key(t),
-            );
-            Some((merged, removed))
-        })
-    } else {
-        None
-    };
-    let ctx = TargetPlanContext {
-        source,
-        manifest,
-        raw_codepoints,
-        shared_merged_codepoints: shared_merged_codepoints.as_ref(),
-        output_dir,
-    };
-
-    let targets = selected_targets
-        .into_iter()
-        .map(|(id, target, emit_base, clones)| ctx.build_target_spec(id, target, emit_base, clones))
-        .collect::<Result<Vec<_>>>()?;
-
-    let auto_rules = manifest
-        .rules
-        .as_ref()
-        .map(|r| r.auto.clone())
-        .unwrap_or_default();
-    let deferred_codepoints = raw_codepoints_arc
-        .filter(|_| targets.iter().any(|t| t.defer_alias_merge))
-        .cloned();
-
-    Ok(BuildPlan {
-        space,
-        parallel_fonts: opts.parallel_fonts,
-        ligatures: manifest.ligatures.clone(),
-        raw_codepoints: deferred_codepoints,
-        auto_rules,
-        targets,
-    })
+    if !needs_shared {
+        return None;
+    }
+    let base = raw_codepoints?;
+    let lig = manifest.ligatures.as_ref()?;
+    if lig.aliases.is_empty() {
+        return None;
+    }
+    let mut merged = base.clone();
+    let removed = merged.merge_aliases(
+        lig.aliases.iter().map(|(a, t)| (a.as_str(), t.as_str())),
+        |t| source.glyphs.contains_key(t),
+    );
+    Some((merged, removed))
 }
 
 struct TargetPlanContext<'a> {
@@ -509,18 +555,14 @@ impl TargetPlanContext<'_> {
         clones: Vec<CloneTargetSpec>,
     ) -> Result<FontTargetSpec> {
         let projection = resolve_target_projection(target, &self.manifest.presets);
-        let projected = project_glyphs(&self.source.glyph_order, &projection)?;
+        let compiled = compile_projection(&projection)?;
+        let projected = compiled.project(&self.source.glyph_order)?;
         let has_aliases = self
             .manifest
             .ligatures
             .as_ref()
             .is_some_and(|l| !l.aliases.is_empty());
-        let exclude_regex = (has_aliases && !projection.exclude.is_empty())
-            .then(|| {
-                RegexSet::new(&projection.exclude)
-                    .map_err(|e| Error::InvalidConfig(format!("Invalid regex in 'exclude': {e}")))
-            })
-            .transpose()?;
+        let exclude_regex = has_aliases.then(|| compiled.into_exclude_set()).flatten();
         let has_renames_or_siblings =
             !projection.rename.is_empty() || !projection.exclude_siblings.is_empty();
         let defer_alias_merge =
@@ -623,42 +665,51 @@ pub(crate) fn resolve_target_codepoints(
     raw_external: Option<&CodepointMap>,
     external: Option<&CodepointMap>,
     removed_aliases: Option<&HashSet<String>>,
-) -> HashSet<u32> {
+) -> Vec<u32> {
     if split_glyph_base(export_name).1.is_some() {
         if external.is_some() || raw_external.is_some() {
-            return HashSet::new();
+            return Vec::new();
         }
         return source
             .glyphs
             .get(source_name)
-            .map(|g| g.unicode.iter().copied().collect())
+            .map(|g| sorted_unique_codepoints(g.unicode.iter().copied()))
             .unwrap_or_default();
     }
     if let Some(ext) = external
         && let Some(codes) = ext.get_raw(export_name)
     {
-        let mut out: HashSet<u32> = codes.iter().copied().collect();
+        let mut out = codes.to_vec();
         if raw_external
             .is_some_and(|raw| !std::ptr::eq(raw, ext) && raw.get_raw(export_name).is_none())
         {
             out.extend(source_fallback_codepoints(export_name, source_name, source));
+            out.sort_unstable();
+            out.dedup();
         }
         return out;
     }
     if removed_aliases.is_some_and(|removed| removed.contains(export_name)) {
-        return HashSet::new();
+        return Vec::new();
     }
     source_fallback_codepoints(export_name, source_name, source)
 }
 
-fn source_fallback_codepoints(export_name: &str, source_name: &str, source: &Font) -> HashSet<u32> {
+fn source_fallback_codepoints(export_name: &str, source_name: &str, source: &Font) -> Vec<u32> {
     source
         .glyphs
         .get(export_name)
         .filter(|g| !g.unicode.is_empty())
         .or_else(|| source.glyphs.get(source_name))
-        .map(|g| g.unicode.iter().copied().collect())
+        .map(|g| sorted_unique_codepoints(g.unicode.iter().copied()))
         .unwrap_or_default()
+}
+
+fn sorted_unique_codepoints(iter: impl IntoIterator<Item = u32>) -> Vec<u32> {
+    let mut cps: Vec<u32> = iter.into_iter().collect();
+    cps.sort_unstable();
+    cps.dedup();
+    cps
 }
 
 #[cfg(test)]
@@ -703,17 +754,9 @@ versionMinor = 0;
         )
         .unwrap();
         let selected = HashSet::from(["alias"]);
-        let plan = build_plan_for_manifest(
-            &tiny_font(),
-            &manifest,
-            Some(&selected),
-            &CompileOptions::default(),
-            None,
-            None,
-            &StdFileProvider,
-            None,
-        )
-        .unwrap();
+        let plan = Compiler::new(Vec::<PathBuf>::new())
+            .build_plan_for_manifest(&tiny_font(), &manifest, Some(&selected), None, None)
+            .unwrap();
         assert_eq!(plan.targets.len(), 1);
         assert!(!plan.targets[0].emit_base);
         assert_eq!(plan.targets[0].clones.len(), 1);
@@ -755,7 +798,7 @@ versionMinor = 0;
             Some(&merged),
             Some(&removed),
         );
-        assert_eq!(resolved, HashSet::from([0xE001, 0xE88A]));
+        assert_eq!(resolved, vec![0xE001, 0xE88A]);
 
         // When `home` is explicitly listed in `.nam`, its source unicode is overridden as usual.
         let mut listed = CodepointMap::new();
@@ -771,7 +814,7 @@ versionMinor = 0;
             Some(&listed),
             Some(&removed_listed),
         );
-        assert_eq!(resolved_listed, HashSet::from([0xE001, 0xE111]));
+        assert_eq!(resolved_listed, vec![0xE001, 0xE111]);
     }
 
     #[test]
@@ -802,16 +845,16 @@ versionMinor = 0;
 
         assert_eq!(
             resolve_target_codepoints("_10k", "_10k", &font, Some(&raw), Some(&raw), None),
-            HashSet::from([0xE951])
+            vec![0xE951]
         );
         // Unprefixed `10k` and single-byte `1` do not match `_10k`/`_1` in `.nam` or `removed`.
         assert_eq!(
             resolve_target_codepoints("10k", "10k", &font, Some(&raw), Some(&raw), None),
-            HashSet::from([0xE955])
+            vec![0xE955]
         );
         assert_eq!(
             resolve_target_codepoints("1", "1", &font, Some(&raw), Some(&raw), None),
-            HashSet::from([0x0031])
+            vec![0x0031]
         );
         let mut merged = raw.clone();
         let removed = merged.merge_aliases([("10k", "home")], |_| true);
@@ -835,7 +878,7 @@ versionMinor = 0;
                 Some(&merged),
                 Some(&removed)
             ),
-            HashSet::from([0xE955])
+            vec![0xE955]
         );
     }
 
@@ -900,17 +943,9 @@ versionMinor = 0;
 }"#,
         )
         .unwrap();
-        let plan = build_plan_for_manifest(
-            &tiny_font(),
-            &manifest,
-            None,
-            &CompileOptions::default(),
-            Some(&raw),
-            None,
-            &StdFileProvider,
-            None,
-        )
-        .unwrap();
+        let plan = Compiler::new(Vec::<PathBuf>::new())
+            .build_plan_for_manifest(&tiny_font(), &manifest, None, Some(&raw), None)
+            .unwrap();
         assert!(!plan.targets[0].defer_alias_merge);
         assert!(plan.targets[1].defer_alias_merge);
         assert!(plan.raw_codepoints.is_some());
@@ -919,6 +954,6 @@ versionMinor = 0;
             .iter()
             .find(|g| g.glyph_name.as_str() == "home")
             .unwrap();
-        assert_eq!(nofill_home.codepoints, HashSet::from([0xE88A]));
+        assert_eq!(nofill_home.codepoints, vec![0xE88A]);
     }
 }

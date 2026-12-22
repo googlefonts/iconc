@@ -16,6 +16,7 @@ use crate::error::{Error, Result};
 use fontir::ir::GlyphPathBuilder;
 use glyphs_reader::Node;
 use kurbo::{BezPath, CubicBez, Line, ParamCurve, Point, Vec2};
+use std::fmt::Write as _;
 
 const K_TANGENT: f64 = 0.7546;
 const K_CU2QU: f64 = 0.75;
@@ -81,7 +82,9 @@ pub(super) fn convert_contour_group(
     upem_scale: f64,
     contours_out: &mut [Vec<BezPath>],
 ) -> Result<()> {
-    let ref_nodes = select_ref_nodes(group);
+    let Some(ref_nodes) = select_ref_nodes(group) else {
+        return Ok(());
+    };
     // Masters can only share the start point and per-segment decisions when their on/off-curve
     // structure matches; otherwise convert each master independently.
     if group.len() > 1 && group.iter().any(|mc| !same_structure(mc.nodes, ref_nodes)) {
@@ -160,9 +163,7 @@ fn segments_from(nodes: &[Node], start_idx: usize) -> Vec<Segment> {
     let mut prev = first.pt;
     let mut offs = Vec::new();
     for n in nodes[start_idx + 1..].iter().chain(&nodes[..start_idx]) {
-        if !n.is_on_curve() {
-            offs.push(n.pt);
-        } else {
+        if n.is_on_curve() {
             segs.push(Segment {
                 start: prev,
                 offs: std::mem::take(&mut offs),
@@ -170,6 +171,8 @@ fn segments_from(nodes: &[Node], start_idx: usize) -> Vec<Segment> {
                 kind: BaseNodeKind::from(n.node_type),
             });
             prev = n.pt;
+        } else {
+            offs.push(n.pt);
         }
     }
     segs.push(Segment {
@@ -291,7 +294,7 @@ fn decide_segment_column(
     }
     let cubics = segs.iter().map(|s| s[seg_idx].as_cubic());
     let live = cubics.clone().filter(|&c| !is_zero(c));
-    if let Some(branch) = decide_simple(live.clone(), upem_scale) {
+    if let Some(branch) = decide_simple(&live, upem_scale) {
         return SegmentDecision::Cubic(branch);
     }
     if live.clone().any(has_single_retracted_handle) {
@@ -321,7 +324,7 @@ fn decide_split(
             if dead_is_second { h1 } else { h2 }
         })
         .filter(|&c| !is_zero(c));
-    let live_branch = decide_simple(live_halves.clone(), upem_scale)
+    let live_branch = decide_simple(&live_halves, upem_scale)
         .unwrap_or_else(|| decide_cu2qu(live_halves, upem_scale));
     let dead_collinear = cubics
         .map(move |c| {
@@ -338,7 +341,7 @@ fn decide_split(
 }
 
 fn decide_simple(
-    live: impl Iterator<Item = CubicBez> + Clone,
+    live: &(impl Iterator<Item = CubicBez> + Clone),
     upem_scale: f64,
 ) -> Option<FittedBranch> {
     if live.clone().all(is_collinear) {
@@ -442,14 +445,80 @@ fn fit_inside(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, tol: f64, depth: u32) -> b
         && fit_inside(mid, mid + d3, (p2 + p3) * 0.5, p3, tol, depth + 1)
 }
 
+/// Stack-allocated UTF-8 scratch buffer for zero-heap-allocation float formatting.
+struct StackBuf {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl StackBuf {
+    fn new() -> Self {
+        Self {
+            buf: [0; 32],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Write for StackBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let end = self.len + bytes.len();
+        let Some(dst) = self.buf.get_mut(self.len..end) else {
+            return Err(std::fmt::Error);
+        };
+        dst.copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
 /// UFO coordinates are written with 6 significant digits (`%.6g`).
 fn q6(v: f64) -> f64 {
     if v.fract() == 0.0 {
         return v;
     }
-    format!("{v:.5e}").parse().unwrap_or(v)
+    let mut buf = StackBuf::new();
+    if write!(buf, "{v:.5e}").is_ok() {
+        buf.as_str().parse().unwrap_or(v)
+    } else {
+        v
+    }
 }
 
 fn q6p(p: Point) -> Point {
     Point::new(q6(p.x), q6(p.y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::q6;
+
+    #[test]
+    fn q6_matches_format_scientific_rounding() {
+        for v in [
+            0.0,
+            -0.0,
+            42.0,
+            -100.0,
+            1.234_567_89,
+            -987.654_321,
+            1e-7,
+            1.234_565e12,
+            0.000_123_456_7,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let expected = if v.fract() == 0.0 {
+                v
+            } else {
+                format!("{v:.5e}").parse().unwrap_or(v)
+            };
+            assert_eq!(q6(v).to_bits(), expected.to_bits(), "mismatch for {v}");
+        }
+    }
 }

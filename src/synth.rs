@@ -156,16 +156,15 @@ pub(crate) fn prepare_synth_space_in_memory(space: &mut FontSpace) -> Result<Vec
 
         // Reuse an already-scheduled synthetic master when multiple mappings sample the same
         // source coordinate (`entry.output`).
-        let pool_idx = match synth_locs
+        let pool_idx = if let Some(existing_idx) = synth_locs
             .iter()
             .position(|loc| locations_equal(loc, &entry.output))
         {
-            Some(existing_idx) => base_pool_idx + existing_idx,
-            None => {
-                let idx = base_pool_idx + synth_locs.len();
-                synth_locs.push(entry.output);
-                idx
-            }
+            base_pool_idx + existing_idx
+        } else {
+            let idx = base_pool_idx + synth_locs.len();
+            synth_locs.push(entry.output);
+            idx
         };
         space.sources.push(SourceLocation {
             pool_idx,

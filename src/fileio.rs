@@ -17,9 +17,15 @@ use std::path::{Path, PathBuf};
 /// so read-only / in-memory streaming providers only need to implement the four read operations.
 pub trait FileProvider: Send + Sync {
     /// Reads the full byte contents of `path`.
+    ///
+    /// # Errors
+    /// Returns an I/O error if `path` cannot be opened or read.
     fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
 
     /// Reads `path` as UTF-8 text.
+    ///
+    /// # Errors
+    /// Returns an I/O error if reading fails or the contents are not valid UTF-8.
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
         let bytes = self.read(path)?;
         String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
@@ -32,9 +38,16 @@ pub trait FileProvider: Send + Sync {
     fn is_file(&self, path: &Path) -> bool;
 
     /// Lists direct children of `dir` as sorted full paths, skipping hidden dot-entries.
+    ///
+    /// # Errors
+    /// Returns an I/O error if `dir` cannot be read.
     fn list_dir(&self, dir: &Path) -> io::Result<Vec<PathBuf>>;
 
     /// Writes `contents` to `path`, creating or truncating the file.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::Unsupported`] by default for read-only providers, or an I/O error
+    /// if writing fails.
     fn write(&self, _path: &Path, _contents: &[u8]) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -43,6 +56,10 @@ pub trait FileProvider: Send + Sync {
     }
 
     /// Recursively creates `path` and any missing parent directories.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::Unsupported`] by default for read-only providers, or an I/O error
+    /// if directory creation fails.
     fn create_dir_all(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,

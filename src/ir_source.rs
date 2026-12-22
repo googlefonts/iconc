@@ -18,12 +18,13 @@ use glyphs_reader::{Font, FontMaster};
 use metadata::{
     build_global_metrics, build_glyph_order, build_static_metadata, default_design_location,
 };
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// Shared pre-lowered glyph outlines indexed by `[orig_glyph_idx][pool_master_idx]`.
 pub(crate) type MasterGlyphPool = Vec<Vec<Option<ir::GlyphInstance>>>;
+
+type MasterNormLocs = Arc<[(usize, NormalizedLocation)]>;
 
 /// Lightweight per-variant glyph descriptor referencing an entry in the shared `MasterGlyphPool`.
 #[derive(Clone, Debug)]
@@ -31,7 +32,7 @@ pub(crate) struct InMemoryGlyphSpec {
     pub glyph_name: GlyphName,
     pub orig_glyph_idx: usize,
     pub export: bool,
-    pub codepoints: HashSet<u32>,
+    pub codepoints: Vec<u32>,
 }
 
 /// Zero-disk `fontir::source::Source` pre-built once from a [`FontSpace`] and
@@ -42,8 +43,8 @@ pub(crate) struct InMemoryFontSource {
     global_metrics: Mutex<Option<GlobalMetrics>>,
     features: Mutex<Option<FeatureSources>>,
     glyph_specs: Mutex<Option<Vec<InMemoryGlyphSpec>>>,
-    glyph_pool: Arc<MasterGlyphPool>,
-    master_norm_locs: Arc<[(usize, NormalizedLocation)]>,
+    glyph_pool: Mutex<Option<Arc<MasterGlyphPool>>>,
+    master_norm_locs: Mutex<Option<MasterNormLocs>>,
     uses_default_gasp: bool,
 }
 
@@ -124,8 +125,8 @@ impl InMemoryFontSource {
             global_metrics: Mutex::new(Some(global_metrics)),
             features: Mutex::new(Some(features)),
             glyph_specs: Mutex::new(Some(glyph_specs)),
-            glyph_pool,
-            master_norm_locs,
+            glyph_pool: Mutex::new(Some(glyph_pool)),
+            master_norm_locs: Mutex::new(Some(master_norm_locs)),
             uses_default_gasp,
         })
     }
@@ -171,6 +172,8 @@ impl Source for InMemoryFontSource {
 
     fn create_glyph_ir_work(&self) -> Result<Vec<Box<IrWork>>, Error> {
         let specs = take_once(&self.glyph_specs, "glyph specs")?;
+        let glyph_pool = take_once(&self.glyph_pool, "glyph pool")?;
+        let master_norm_locs = take_once(&self.master_norm_locs, "master normalized locations")?;
         Ok(specs
             .into_iter()
             .map(|spec| {
@@ -179,8 +182,8 @@ impl Source for InMemoryFontSource {
                     orig_glyph_idx: spec.orig_glyph_idx,
                     export: spec.export,
                     codepoints: Mutex::new(Some(spec.codepoints)),
-                    glyph_pool: Arc::clone(&self.glyph_pool),
-                    master_norm_locs: Arc::clone(&self.master_norm_locs),
+                    glyph_pool: Arc::clone(&glyph_pool),
+                    master_norm_locs: Arc::clone(&master_norm_locs),
                 }) as Box<IrWork>
             })
             .collect())
@@ -269,9 +272,9 @@ struct InMemoryGlyphIrWork {
     glyph_name: GlyphName,
     orig_glyph_idx: usize,
     export: bool,
-    codepoints: Mutex<Option<HashSet<u32>>>,
+    codepoints: Mutex<Option<Vec<u32>>>,
     glyph_pool: Arc<MasterGlyphPool>,
-    master_norm_locs: Arc<[(usize, NormalizedLocation)]>,
+    master_norm_locs: MasterNormLocs,
 }
 
 impl Work<Context, WorkId, Error> for InMemoryGlyphIrWork {
@@ -286,7 +289,9 @@ impl Work<Context, WorkId, Error> for InMemoryGlyphIrWork {
     fn exec(&self, context: &Context) -> Result<(), Error> {
         let mut builder = ir::GlyphBuilder::new(self.glyph_name.clone());
         builder.emit_to_binary = self.export;
-        builder.codepoints = take_once(&self.codepoints, "glyph codepoints")?;
+        builder.codepoints = take_once(&self.codepoints, "glyph codepoints")?
+            .into_iter()
+            .collect();
         let pool_masters = &self.glyph_pool[self.orig_glyph_idx];
         for (pool_idx, norm_loc) in self.master_norm_locs.iter() {
             if let Some(instance) = pool_masters.get(*pool_idx).and_then(Option::as_ref) {
@@ -351,13 +356,13 @@ fn resolve_sources<'a>(
         if !is_on_point_axes(&src.location, &point_axes) {
             continue;
         }
-        let (master, style_name) = master_order
-            .get(pool_idx)
-            .map(|&src_idx| {
+        let (master, style_name) = master_order.get(pool_idx).map_or(
+            (template_master, src.style_name.as_str()),
+            |&src_idx| {
                 let master = &source.masters[src_idx];
                 (master, master.name.as_str())
-            })
-            .unwrap_or((template_master, src.style_name.as_str()));
+            },
+        );
         let dloc = src.location.subset_axes(axes);
         let nloc = dloc.to_normalized(axes)?;
         if default_idx.is_none() && pool_idx < num_authored && dloc == default_dloc {
@@ -434,7 +439,7 @@ versionMinor = 2;
             glyph_name: GlyphName::new(".notdef"),
             orig_glyph_idx: 0,
             export: true,
-            codepoints: HashSet::from([0xE001]),
+            codepoints: vec![0xE001],
         }];
         InMemoryFontSource::try_new(FontSourceBuildArgs {
             source: font,
@@ -538,7 +543,7 @@ versionMinor = 2;
             glyph_name: GlyphName::new(name),
             orig_glyph_idx: idx,
             export: true,
-            codepoints: HashSet::new(),
+            codepoints: Vec::new(),
         };
         let specs = vec![
             mk("zeta", 0),
@@ -589,9 +594,14 @@ versionMinor = 2;
 
     #[test]
     fn test_glyph_work_populates_context_and_moves_codepoints() {
+        use std::collections::HashSet;
+
         let font = sample_two_master_font();
         let src = build_test_source(&font);
         let works = src.create_glyph_ir_work().unwrap();
+        // `InMemoryFontSource` releases its own `glyph_pool` ref as soon as work items are created
+        // so the pool can drop before `fontbe` backend serialization begins.
+        assert!(src.glyph_pool.lock().unwrap().is_none());
         assert_eq!(works.len(), 1);
         let work = &works[0];
         let root = Context::new_root(Flags::default());
@@ -673,7 +683,7 @@ versionMinor = 2;
             glyph_name: GlyphName::new(".notdef"),
             orig_glyph_idx: 0,
             export: true,
-            codepoints: HashSet::new(),
+            codepoints: Vec::new(),
         }];
         let src = InMemoryFontSource::try_new(FontSourceBuildArgs {
             source: &font,
@@ -726,7 +736,7 @@ versionMinor = 2;
                 glyph_name: GlyphName::new(".notdef"),
                 orig_glyph_idx: 0,
                 export: true,
-                codepoints: HashSet::new(),
+                codepoints: Vec::new(),
             }]
         };
         let res = InMemoryFontSource::try_new(FontSourceBuildArgs {
@@ -838,7 +848,7 @@ versionMinor = 0;
             glyph_name: GlyphName::new(".notdef"),
             orig_glyph_idx: 0,
             export: true,
-            codepoints: HashSet::new(),
+            codepoints: Vec::new(),
         }];
         let src = InMemoryFontSource::try_new(FontSourceBuildArgs {
             source: &font,
@@ -852,7 +862,10 @@ versionMinor = 0;
             fea_content: String::new(),
         })
         .unwrap();
-        assert_eq!(src.master_norm_locs.len(), 2);
+        assert_eq!(
+            src.master_norm_locs.lock().unwrap().as_ref().unwrap().len(),
+            2
+        );
         let (meta, _) = take_once(&src.static_metadata, "static metadata").unwrap();
         assert_eq!(meta.axes.len(), 1);
         let metrics = take_once(&src.global_metrics, "global metrics").unwrap();
@@ -869,7 +882,7 @@ versionMinor = 0;
             glyph_name: GlyphName::new(".notdef"),
             orig_glyph_idx: 0,
             export: true,
-            codepoints: HashSet::new(),
+            codepoints: Vec::new(),
         }];
         let mapped_src = InMemoryFontSource::try_new(FontSourceBuildArgs {
             source: &font,
@@ -883,7 +896,16 @@ versionMinor = 0;
             fea_content: String::new(),
         })
         .unwrap();
-        assert_eq!(mapped_src.master_norm_locs.len(), 2);
+        assert_eq!(
+            mapped_src
+                .master_norm_locs
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]

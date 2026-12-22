@@ -107,6 +107,7 @@ axes = (
 customParameters = (
   {{ name = "Use Typo Metrics"; value = 1; }}{panose_param}
 );
+date = "2025-01-01 00:00:00 +0000";
 familyName = "Test Icons";
 fontMaster = (
   {masters}

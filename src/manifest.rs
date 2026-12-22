@@ -2,7 +2,7 @@
 
 mod projection;
 
-pub(crate) use projection::{project_glyphs, resolve_target_projection};
+pub(crate) use projection::{compile_projection, resolve_target_projection};
 
 use crate::error::{Error, Result};
 use crate::features::{LigatureConfig, VariationRuleConfig};

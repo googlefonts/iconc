@@ -131,12 +131,12 @@ pub(crate) fn generate_ligatures_fea<S: AsRef<str>>(
 
     // `write_fonts::LigatureSubBuilder` sorts each `LigatureSet` by descending component count and
     // splits GSUB LookupType 4 subtables automatically; deduplicate by expanded token sequence
-    // (keeping the first / glyph entry) and sort for stable `.fea`.
-    let mut seen_tokens: HashSet<String> = HashSet::new();
-    let mut entries: Vec<(String, &str)> = glyph_entries
-        .chain(alias_entries)
-        .filter(|(tokens, _)| seen_tokens.insert(tokens.clone()))
-        .collect();
+    // (keeping the first / glyph entry) without cloning token strings, then sort for stable `.fea`.
+    let mut unique_entries: HashMap<String, &str> = HashMap::with_capacity(glyph_names.len());
+    for (tokens, glyph_name) in glyph_entries.chain(alias_entries) {
+        unique_entries.entry(tokens).or_insert(glyph_name);
+    }
+    let mut entries: Vec<(String, &str)> = unique_entries.into_iter().collect();
     entries.sort_unstable();
 
     let mut out = String::with_capacity(entries.len() * 48 + 192);
@@ -222,7 +222,7 @@ fn expand_ligature_tokens(input: &str, use_digit_prefix: bool) -> String {
             '_' => out.push_str("underscore"),
             '-' => out.push_str("hyphen"),
             '0'..='9' => {
-                let d = (ch as u32 - '0' as u32) as usize;
+                let d = usize::from(ch as u8 - b'0');
                 out.push_str(if use_digit_prefix {
                     PREFIXED_DIGITS[d]
                 } else {

@@ -70,13 +70,105 @@ pub(crate) fn resolve_target_projection<'a>(
     }
 }
 
-/// Applies `exclude` regexes, exact `exclude_glyphs` (plus `<name>.*` alternates), ordered
-/// `rename` regex replacements (earlier entry wins on export-name collision), and conditional
-/// per-base `exclude_siblings` rules.
-pub(crate) fn project_glyphs<'g, S: AsRef<str>>(
-    glyph_names: &'g [S],
-    projection: &ResolvedProjection<'_>,
-) -> Result<Vec<ProjectedGlyph<'g>>> {
+/// Compiled glyph-projection regexes and exclusion sets ready to project a glyph list (and hand
+/// off its compiled `exclude_set` for alias filtering without recompiling).
+pub(crate) struct CompiledProjection<'a> {
+    exclude_set: Option<RegexSet>,
+    exclude_glyphs: &'a HashSet<&'a str>,
+    rename_rules: Vec<(Regex, &'a str)>,
+    sibling_rules: Vec<(Regex, Regex)>,
+}
+
+impl CompiledProjection<'_> {
+    /// Applies compiled `exclude`, `exclude_glyphs`, ordered `rename`, and conditional per-base
+    /// `exclude_siblings` rules to `glyph_names`.
+    pub(crate) fn project<'g, S: AsRef<str>>(
+        &self,
+        glyph_names: &'g [S],
+    ) -> Result<Vec<ProjectedGlyph<'g>>> {
+        let identity_prio = self.rename_rules.len();
+        let mut winners: HashMap<Cow<'g, str>, (usize, usize, &'g str)> =
+            HashMap::with_capacity(glyph_names.len());
+
+        for (idx, raw_gname) in glyph_names.iter().enumerate() {
+            let gname = raw_gname.as_ref();
+            if self.is_excluded(gname) {
+                continue;
+            }
+            let (matched_prio, export_name) = self.apply_rename(gname, identity_prio)?;
+            winners
+                .entry(export_name)
+                .and_modify(|existing| {
+                    if matched_prio < existing.0 {
+                        *existing = (matched_prio, idx, gname);
+                    }
+                })
+                .or_insert((matched_prio, idx, gname));
+        }
+
+        let mut ordered: Vec<ProjectedGlyph<'g>> = winners
+            .into_iter()
+            .map(
+                |(export_name, (_, source_idx, source_name))| ProjectedGlyph {
+                    source_idx,
+                    export_name,
+                    source_name,
+                },
+            )
+            .collect();
+        ordered.sort_unstable_by_key(|g| g.source_idx);
+        apply_sibling_exclusions(&mut ordered, &self.sibling_rules);
+        Ok(ordered)
+    }
+
+    /// Consumes this compiled projection, returning its compiled `exclude` [`RegexSet`] (if any)
+    /// so callers can reuse it for alias filtering without compiling the regexes twice.
+    pub(crate) fn into_exclude_set(self) -> Option<RegexSet> {
+        self.exclude_set
+    }
+
+    fn is_excluded(&self, gname: &str) -> bool {
+        if !self.exclude_glyphs.is_empty() {
+            let (base, _) = split_glyph_base(gname);
+            if is_alias_excluded(gname, self.exclude_glyphs, None)
+                || (base != gname && is_alias_excluded(base, self.exclude_glyphs, None))
+            {
+                return true;
+            }
+        }
+        self.exclude_set
+            .as_ref()
+            .is_some_and(|set| set.is_match(gname))
+    }
+
+    fn apply_rename<'g>(
+        &self,
+        gname: &'g str,
+        identity_prio: usize,
+    ) -> Result<(usize, Cow<'g, str>)> {
+        let (matched_prio, export_name) = self
+            .rename_rules
+            .iter()
+            .enumerate()
+            .find_map(|(prio, (re, rep))| match re.replace(gname, *rep) {
+                Cow::Owned(renamed) => Some((prio, Cow::Owned(renamed))),
+                Cow::Borrowed(_) => None,
+            })
+            .unwrap_or((identity_prio, Cow::Borrowed(gname)));
+        if matched_prio < identity_prio && export_name.is_empty() {
+            return Err(Error::InvalidConfig(format!(
+                "Rename rule '{}' produced an empty export name for glyph '{gname}'",
+                self.rename_rules[matched_prio].0.as_str()
+            )));
+        }
+        Ok((matched_prio, export_name))
+    }
+}
+
+/// Compiles all regex patterns in `projection` once.
+pub(crate) fn compile_projection<'a>(
+    projection: &'a ResolvedProjection<'a>,
+) -> Result<CompiledProjection<'a>> {
     let exclude_set = (!projection.exclude.is_empty())
         .then(|| {
             RegexSet::new(&projection.exclude)
@@ -111,63 +203,27 @@ pub(crate) fn project_glyphs<'g, S: AsRef<str>>(
             Ok((when_re, drop_re))
         })
         .collect::<Result<_>>()?;
+    Ok(CompiledProjection {
+        exclude_set,
+        exclude_glyphs: &projection.exclude_glyphs,
+        rename_rules,
+        sibling_rules,
+    })
+}
 
-    let identity_prio = rename_rules.len();
-    let mut winners: HashMap<Cow<'g, str>, (usize, usize, &'g str)> =
-        HashMap::with_capacity(glyph_names.len());
+#[cfg(test)]
+fn project_glyphs<'g, S: AsRef<str>>(
+    glyph_names: &'g [S],
+    projection: &ResolvedProjection<'_>,
+) -> Result<Vec<ProjectedGlyph<'g>>> {
+    compile_projection(projection)?.project(glyph_names)
+}
 
-    for (idx, raw_gname) in glyph_names.iter().enumerate() {
-        let gname = raw_gname.as_ref();
-        if !projection.exclude_glyphs.is_empty() {
-            let (base, _) = split_glyph_base(gname);
-            if is_alias_excluded(gname, &projection.exclude_glyphs, None)
-                || (base != gname && is_alias_excluded(base, &projection.exclude_glyphs, None))
-            {
-                continue;
-            }
-        }
-        if exclude_set.as_ref().is_some_and(|set| set.is_match(gname)) {
-            continue;
-        }
-
-        let (matched_prio, export_name) = rename_rules
-            .iter()
-            .enumerate()
-            .find_map(|(prio, (re, rep))| match re.replace(gname, *rep) {
-                Cow::Owned(renamed) => Some((prio, Cow::Owned(renamed))),
-                Cow::Borrowed(_) => None,
-            })
-            .unwrap_or((identity_prio, Cow::Borrowed(gname)));
-        if matched_prio < identity_prio && export_name.is_empty() {
-            return Err(Error::InvalidConfig(format!(
-                "Rename rule '{}' produced an empty export name for glyph '{gname}'",
-                rename_rules[matched_prio].0.as_str()
-            )));
-        }
-
-        winners
-            .entry(export_name)
-            .and_modify(|existing| {
-                if matched_prio < existing.0 {
-                    *existing = (matched_prio, idx, gname);
-                }
-            })
-            .or_insert((matched_prio, idx, gname));
-    }
-
-    let mut ordered: Vec<ProjectedGlyph<'g>> = winners
-        .into_iter()
-        .map(
-            |(export_name, (_, source_idx, source_name))| ProjectedGlyph {
-                source_idx,
-                export_name,
-                source_name,
-            },
-        )
-        .collect();
-    ordered.sort_unstable_by_key(|g| g.source_idx);
-
-    for (when_re, drop_re) in &sibling_rules {
+fn apply_sibling_exclusions(
+    ordered: &mut Vec<ProjectedGlyph<'_>>,
+    sibling_rules: &[(Regex, Regex)],
+) {
+    for (when_re, drop_re) in sibling_rules {
         let triggered: HashSet<String> = ordered
             .iter()
             .filter(|g| when_re.is_match(&g.export_name))
@@ -183,8 +239,6 @@ pub(crate) fn project_glyphs<'g, S: AsRef<str>>(
             });
         }
     }
-
-    Ok(ordered)
 }
 
 #[cfg(test)]

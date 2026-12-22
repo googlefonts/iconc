@@ -8,6 +8,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Errors produced while loading configs/sources, synthesizing masters, or compiling fonts.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// Filesystem read, write, or directory listing failure.
     #[error("I/O error at {path}: {source}")]
@@ -44,6 +45,10 @@ pub enum Error {
     /// OpenType binary table parsing or serialization error.
     #[error("OpenType table error in {path}: {message}")]
     FontTable { path: PathBuf, message: String },
+
+    /// Unexpected panic caught on a compilation job (matching `fontc::Error::Panic`).
+    #[error("Compilation panicked: {0}")]
+    Panic(String),
 }
 
 impl Error {
