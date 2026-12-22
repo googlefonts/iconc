@@ -3,27 +3,20 @@
 
 use crate::error::{Error, Result};
 use crate::space::{FontSpace, SourceLocation, normalize_mappings_for_space};
+use crate::tt_convert::CompactGlyph;
 use font_types::Tag;
 use fontdrasil::coords::{DesignLocation, NormalizedCoord, NormalizedLocation};
 use fontdrasil::types::Axes;
 use fontdrasil::variations::{RoundingBehaviour, VariationModel};
 use fontir::ir;
-use kurbo::{BezPath, PathEl, Point};
 use std::collections::{HashMap, HashSet};
 
 /// Per-axis design-space tolerance for deduplicating mapping locations and matching near-default
 /// dropped axes.
 pub(crate) const LOCATION_EPSILON: f64 = 1e-9;
 
-/// Reusable per-thread flat scratch buffers eliminating per-glyph `Vec<f64>` heap allocations.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SynthScratch {
-    masters_flat: Vec<f64>,
-    out_vals: Vec<f64>,
-}
-
-/// Precompiled [`VariationModel`] master weights for synthesizing intermediate masters directly
-/// on `fontir::ir::GlyphInstance` (`kurbo::BezPath`) coordinate vectors.
+/// Precompiled [`VariationModel`] master weights for synthesizing intermediate masters on demand
+/// directly from flat [`CompactGlyph`] coordinate buffers.
 #[derive(Clone, Debug)]
 pub(crate) struct SynthVariationPlan {
     axis_order: Vec<Tag>,
@@ -32,6 +25,87 @@ pub(crate) struct SynthVariationPlan {
     default_master_idx: usize,
     synth_locs: Vec<NormalizedLocation>,
     target_weights: Vec<Vec<(usize, f64)>>,
+}
+
+/// Borrowed dense weights or freshly compiled sparse weights for one glyph.
+enum GlyphWeights<'a> {
+    Dense(&'a [Vec<(usize, f64)>]),
+    Sparse(Vec<Vec<(usize, f64)>>),
+}
+
+impl GlyphWeights<'_> {
+    fn as_slice(&self) -> &[Vec<(usize, f64)>] {
+        match self {
+            Self::Dense(w) => w,
+            Self::Sparse(w) => w,
+        }
+    }
+}
+
+/// Validated per-glyph synthesis context ready to materialize any derived master on demand
+/// directly from authored [`CompactGlyph`] slices without copying into a flat master matrix.
+pub(crate) struct GlyphSynth<'a> {
+    masters: Vec<&'a CompactGlyph>,
+    template: &'a CompactGlyph,
+    weights: GlyphWeights<'a>,
+    interp_height: bool,
+    interp_vert_origin: bool,
+}
+
+impl GlyphSynth<'_> {
+    /// Materializes derived master `synth_idx`, reusing `out_coords` across calls for one glyph.
+    pub(crate) fn synthesize(
+        &self,
+        synth_idx: usize,
+        out_coords: &mut Vec<f64>,
+    ) -> Result<ir::GlyphInstance> {
+        let weights = self.weights.as_slice().get(synth_idx).ok_or_else(|| {
+            Error::Synth(format!(
+                "Synthesized master index {synth_idx} out of bounds (plan has {})",
+                self.weights.as_slice().len()
+            ))
+        })?;
+        out_coords.resize(self.template.coords.len(), 0.0);
+        out_coords.fill(0.0);
+
+        let mut width = 0.0;
+        let mut height = 0.0;
+        let mut vertical_origin = 0.0;
+        for &(master_idx, weight) in weights {
+            let Some(&master) = self.masters.get(master_idx) else {
+                return Err(Error::Synth(format!(
+                    "Master index {master_idx} out of bounds (have {})",
+                    self.masters.len()
+                )));
+            };
+            for (dst, &src) in out_coords.iter_mut().zip(master.coords.iter()) {
+                *dst += src * weight;
+            }
+            width += master.width * weight;
+            if self.interp_height {
+                height += master.height.unwrap_or(0.0) * weight;
+            }
+            if self.interp_vert_origin {
+                vertical_origin += master.vertical_origin.unwrap_or(0.0) * weight;
+            }
+        }
+        for v in &mut *out_coords {
+            *v += 0.0;
+        }
+        let width = width + 0.0;
+        let height = if self.interp_height {
+            Some(height + 0.0)
+        } else {
+            self.template.height
+        };
+        let vertical_origin = if self.interp_vert_origin {
+            Some(vertical_origin + 0.0)
+        } else {
+            self.template.vertical_origin
+        };
+        self.template
+            .to_instance_with(width, height, vertical_origin, out_coords)
+    }
 }
 
 /// Precomputes normalized axis-fitted master/target coordinates and sparse linear interpolation
@@ -69,13 +143,13 @@ pub(crate) fn build_synth_variation_plan(
     })
 }
 
-/// Synthesizes target master outlines for one glyph using `plan` and reusable `scratch` buffers.
-pub(crate) fn execute_schedule_for_masters(
-    plan: &SynthVariationPlan,
+/// Validates authored `masters` for `glyph_name` against `plan` and returns a lightweight
+/// [`GlyphSynth`] for on-demand master synthesis.
+pub(crate) fn prepare_glyph_synth<'a>(
+    plan: &'a SynthVariationPlan,
     glyph_name: &str,
-    masters: &[Option<ir::GlyphInstance>],
-    scratch: &mut SynthScratch,
-) -> Result<Vec<ir::GlyphInstance>> {
+    masters: &'a [Option<CompactGlyph>],
+) -> Result<GlyphSynth<'a>> {
     if masters.len() != plan.authored_locs.len() {
         return Err(Error::Synth(format!(
             "Master count mismatch in glyph '{glyph_name}': expected {}, got {}",
@@ -83,52 +157,81 @@ pub(crate) fn execute_schedule_for_masters(
             masters.len(),
         )));
     }
-    if masters.iter().all(Option::is_some)
+
+    let (present_masters, template, weights) = if masters.iter().all(Option::is_some)
         && let Some(template) = masters
             .get(plan.default_master_idx)
             .and_then(Option::as_ref)
     {
-        return apply_weights(
-            &plan.target_weights,
-            glyph_name,
-            masters.iter().flatten(),
+        (
+            masters.iter().flatten().collect::<Vec<_>>(),
             template,
-            scratch,
-        );
-    }
-
-    // Sparse fallback when a glyph is defined only in a subset of masters.
-    let mut present_locs = Vec::with_capacity(masters.len());
-    let mut present_is_default = Vec::with_capacity(masters.len());
-    let mut present_masters = Vec::with_capacity(masters.len());
-    let mut template = None;
-    for ((slot, loc), &is_def) in masters
-        .iter()
-        .zip(&plan.authored_locs)
-        .zip(&plan.authored_is_default)
-    {
-        if let Some(m) = slot.as_ref() {
-            if template.is_none() && is_def {
-                template = Some(m);
+            GlyphWeights::Dense(&plan.target_weights),
+        )
+    } else {
+        // Sparse fallback when a glyph is defined only in a subset of masters.
+        let mut present_locs = Vec::with_capacity(masters.len());
+        let mut present_is_default = Vec::with_capacity(masters.len());
+        let mut present_masters = Vec::with_capacity(masters.len());
+        let mut template = None;
+        for ((slot, loc), &is_def) in masters
+            .iter()
+            .zip(&plan.authored_locs)
+            .zip(&plan.authored_is_default)
+        {
+            if let Some(m) = slot.as_ref() {
+                if template.is_none() && is_def {
+                    template = Some(m);
+                }
+                present_locs.push(loc);
+                present_is_default.push(is_def);
+                present_masters.push(m);
             }
-            present_locs.push(loc);
-            present_is_default.push(is_def);
-            present_masters.push(m);
         }
-    }
-    let Some(template) = template.or_else(|| present_masters.first().copied()) else {
-        return Err(Error::Synth(format!(
-            "No authored masters found for '{glyph_name}'"
-        )));
+        let Some(template) = template.or_else(|| present_masters.first().copied()) else {
+            return Err(Error::Synth(format!(
+                "No authored masters found for '{glyph_name}'"
+            )));
+        };
+        let sub_weights = compile_weights(
+            &plan.axis_order,
+            &present_locs,
+            &present_is_default,
+            &plan.synth_locs,
+        )?;
+        (present_masters, template, GlyphWeights::Sparse(sub_weights))
     };
 
-    let sub_weights = compile_weights(
-        &plan.axis_order,
-        &present_locs,
-        &present_is_default,
-        &plan.synth_locs,
-    )?;
-    apply_weights(&sub_weights, glyph_name, present_masters, template, scratch)
+    for master in &present_masters {
+        if master.tags != template.tags || master.coords.len() != template.coords.len() {
+            return Err(Error::Synth(format!(
+                "Incompatible contours in '{glyph_name}'"
+            )));
+        }
+    }
+
+    let interp_height =
+        !present_masters.is_empty() && present_masters.iter().all(|m| m.height.is_some());
+    let interp_vert_origin =
+        !present_masters.is_empty() && present_masters.iter().all(|m| m.vertical_origin.is_some());
+
+    Ok(GlyphSynth {
+        masters: present_masters,
+        template,
+        weights,
+        interp_height,
+        interp_vert_origin,
+    })
+}
+
+/// Eagerly validates authored `masters` against `plan` during pool loading so contour or sparse
+/// master errors fail fast before `fontc` runs.
+pub(crate) fn validate_masters_for_synth(
+    plan: &SynthVariationPlan,
+    glyph_name: &str,
+    masters: &[Option<CompactGlyph>],
+) -> Result<()> {
+    prepare_glyph_synth(plan, glyph_name, masters).map(|_| ())
 }
 
 /// Consumes `space.mappings` to synthesize corner/intermediate masters via [`VariationModel`] and
@@ -249,180 +352,6 @@ fn compile_weights(
         .collect()
 }
 
-fn apply_weights<'a>(
-    target_weights: &[Vec<(usize, f64)>],
-    glyph_name: &str,
-    masters: impl IntoIterator<Item = &'a ir::GlyphInstance>,
-    template: &ir::GlyphInstance,
-    scratch: &mut SynthScratch,
-) -> Result<Vec<ir::GlyphInstance>> {
-    let masters: Vec<&ir::GlyphInstance> = masters.into_iter().collect();
-    let interp_height = !masters.is_empty() && masters.iter().all(|m| m.height.is_some());
-    let interp_vert_origin =
-        !masters.is_empty() && masters.iter().all(|m| m.vertical_origin.is_some());
-
-    scratch.masters_flat.clear();
-    let mut stride: Option<usize> = None;
-    for master in masters {
-        let before = scratch.masters_flat.len();
-        append_glyph_interpolation_values(
-            glyph_name,
-            master,
-            template,
-            interp_height,
-            interp_vert_origin,
-            &mut scratch.masters_flat,
-        )?;
-        stride.get_or_insert(scratch.masters_flat.len() - before);
-    }
-
-    let stride = stride.unwrap_or(0);
-    scratch.out_vals.resize(stride, 0.0);
-    let mut out = Vec::with_capacity(target_weights.len());
-    for weights in target_weights {
-        scratch.out_vals.fill(0.0);
-        for &(master_idx, weight) in weights {
-            let src = &scratch.masters_flat[master_idx * stride..(master_idx + 1) * stride];
-            for (dst, &v) in scratch.out_vals.iter_mut().zip(src) {
-                *dst += v * weight;
-            }
-        }
-        out.push(rebuild_glyph_instance(
-            template,
-            &scratch.out_vals,
-            interp_height,
-            interp_vert_origin,
-        )?);
-    }
-    Ok(out)
-}
-
-fn append_glyph_interpolation_values(
-    glyph_name: &str,
-    inst: &ir::GlyphInstance,
-    template: &ir::GlyphInstance,
-    interp_height: bool,
-    interp_vert_origin: bool,
-    values: &mut Vec<f64>,
-) -> Result<()> {
-    if inst.contours.len() != template.contours.len() {
-        return Err(Error::Synth(format!(
-            "Incompatible contour count in '{glyph_name}': {} vs {}",
-            inst.contours.len(),
-            template.contours.len(),
-        )));
-    }
-    for (contour, template_contour) in inst.contours.iter().zip(&template.contours) {
-        let (elements, template_elements) = (contour.elements(), template_contour.elements());
-        if elements.len() != template_elements.len() {
-            return Err(Error::Synth(format!(
-                "Incompatible contour segments in '{glyph_name}'"
-            )));
-        }
-        for (&el, template_el) in elements.iter().zip(template_elements) {
-            if std::mem::discriminant(&el) != std::mem::discriminant(template_el) {
-                return Err(Error::Synth(format!(
-                    "Incompatible contour segments in '{glyph_name}'"
-                )));
-            }
-            match el {
-                PathEl::MoveTo(p0) | PathEl::LineTo(p0) => values.extend_from_slice(&[p0.x, p0.y]),
-                PathEl::QuadTo(p0, p1) => values.extend_from_slice(&[p0.x, p0.y, p1.x, p1.y]),
-                PathEl::CurveTo(p0, p1, p2) => {
-                    values.extend_from_slice(&[p0.x, p0.y, p1.x, p1.y, p2.x, p2.y]);
-                }
-                PathEl::ClosePath => {}
-            }
-        }
-    }
-    values.push(inst.width);
-    if interp_height {
-        values.push(inst.height.unwrap_or(0.0));
-    }
-    if interp_vert_origin {
-        values.push(inst.vertical_origin.unwrap_or(0.0));
-    }
-    Ok(())
-}
-
-fn rebuild_glyph_instance(
-    template: &ir::GlyphInstance,
-    vals: &[f64],
-    interp_height: bool,
-    interp_vert_origin: bool,
-) -> Result<ir::GlyphInstance> {
-    let mut cursor = vals.iter().copied();
-    let contours: Vec<BezPath> = template
-        .contours
-        .iter()
-        .map(|contour| {
-            let els = contour
-                .elements()
-                .iter()
-                .map(|el| {
-                    Ok(match el {
-                        PathEl::MoveTo(_) => PathEl::MoveTo(next_point(&mut cursor)?),
-                        PathEl::LineTo(_) => PathEl::LineTo(next_point(&mut cursor)?),
-                        PathEl::QuadTo(_, _) => {
-                            PathEl::QuadTo(next_point(&mut cursor)?, next_point(&mut cursor)?)
-                        }
-                        PathEl::CurveTo(_, _, _) => PathEl::CurveTo(
-                            next_point(&mut cursor)?,
-                            next_point(&mut cursor)?,
-                            next_point(&mut cursor)?,
-                        ),
-                        PathEl::ClosePath => PathEl::ClosePath,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(BezPath::from_vec(els))
-        })
-        .collect::<Result<_>>()?;
-
-    let width = cursor
-        .next()
-        .ok_or_else(|| Error::Synth("Insufficient interpolation values".into()))?
-        + 0.0;
-    let height = if interp_height {
-        Some(
-            cursor
-                .next()
-                .ok_or_else(|| Error::Synth("Insufficient interpolation values".into()))?
-                + 0.0,
-        )
-    } else {
-        template.height
-    };
-    let vertical_origin = if interp_vert_origin {
-        Some(
-            cursor
-                .next()
-                .ok_or_else(|| Error::Synth("Insufficient interpolation values".into()))?
-                + 0.0,
-        )
-    } else {
-        template.vertical_origin
-    };
-    if cursor.next().is_some() {
-        return Err(Error::Synth("Unconsumed interpolation values".into()));
-    }
-
-    Ok(ir::GlyphInstance {
-        width,
-        height,
-        vertical_origin,
-        contours,
-        components: Vec::new(),
-    })
-}
-
-fn next_point(cursor: &mut impl Iterator<Item = f64>) -> Result<Point> {
-    let (Some(x), Some(y)) = (cursor.next(), cursor.next()) else {
-        return Err(Error::Synth("Insufficient interpolation values".into()));
-    };
-    Ok(Point::new(x + 0.0, y + 0.0))
-}
-
 fn to_fitted_normalized_location(axes: &Axes, design_loc: &DesignLocation) -> NormalizedLocation {
     axes.iter()
         .map(|axis| {
@@ -460,6 +389,7 @@ mod tests {
     use super::*;
     use crate::space::{AxisConfig, InstanceLocation, SpaceMapping, to_ir_axes};
     use fontdrasil::coords::DesignCoord;
+    use kurbo::{BezPath, PathEl};
 
     fn loc(pairs: &[(Tag, f64)]) -> DesignLocation {
         pairs
@@ -487,20 +417,26 @@ mod tests {
         }
     }
 
-    fn rect_instance(inset: f64, width: f64) -> ir::GlyphInstance {
+    fn rect_compact(inset: f64, width: f64) -> CompactGlyph {
         let mut path = BezPath::new();
         path.move_to((inset, inset));
         path.line_to((960.0 - inset, inset));
         path.line_to((960.0 - inset, 960.0 - inset));
         path.line_to((inset, 960.0 - inset));
         path.close_path();
-        ir::GlyphInstance {
-            width,
-            height: Some(0.0),
-            vertical_origin: None,
-            contours: vec![path],
-            components: Vec::new(),
-        }
+        CompactGlyph::from_contours(width, Some(0.0), None, &[path])
+    }
+
+    fn synth_all(
+        plan: &SynthVariationPlan,
+        glyph_name: &str,
+        masters: &[Option<CompactGlyph>],
+    ) -> Result<Vec<ir::GlyphInstance>> {
+        let prepared = prepare_glyph_synth(plan, glyph_name, masters)?;
+        let mut out_coords = Vec::new();
+        (0..plan.synth_locs.len())
+            .map(|i| prepared.synthesize(i, &mut out_coords))
+            .collect()
     }
 
     fn first_x(inst: &ir::GlyphInstance) -> f64 {
@@ -629,15 +565,14 @@ mod tests {
 
         let plan = build_synth_variation_plan(&axes, &source_locs, &targets).unwrap();
         let masters = vec![
-            Some(rect_instance(100.0, 960.0)),
-            Some(rect_instance(140.0, 960.0)),
-            Some(rect_instance(120.0, 960.0)),
-            Some(rect_instance(200.0, 960.0)),
-            Some(rect_instance(260.0, 960.0)),
-            Some(rect_instance(252.0, 960.0)),
+            Some(rect_compact(100.0, 960.0)),
+            Some(rect_compact(140.0, 960.0)),
+            Some(rect_compact(120.0, 960.0)),
+            Some(rect_compact(200.0, 960.0)),
+            Some(rect_compact(260.0, 960.0)),
+            Some(rect_compact(252.0, 960.0)),
         ];
-        let mut scratch = SynthScratch::default();
-        let synth = execute_schedule_for_masters(&plan, "test", &masters, &mut scratch).unwrap();
+        let synth = synth_all(&plan, "test", &masters).unwrap();
         assert_eq!(synth.len(), 2);
         assert!((first_x(&synth[0]) - 150.0).abs() < 1e-9);
         assert!((first_x(&synth[1]) - 297.0).abs() < 1e-9);
@@ -645,8 +580,7 @@ mod tests {
 
         let mut sparse = masters.clone();
         sparse[4] = None;
-        let synth_sparse =
-            execute_schedule_for_masters(&plan, "test", &sparse, &mut scratch).unwrap();
+        let synth_sparse = synth_all(&plan, "test", &sparse).unwrap();
         assert!((first_x(&synth_sparse[1]) - 282.0).abs() < 1e-9);
     }
 
@@ -746,15 +680,14 @@ mod tests {
         let targets = vec![loc(&[(wght, 550.0)]), loc(&[(opsz, 24.0), (wght, 550.0)])];
         let plan = build_synth_variation_plan(&axes, &source_locs, &targets).unwrap();
 
-        let mut scratch = SynthScratch::default();
-        let mut m0 = rect_instance(100.0, 960.0);
+        let mut m0 = rect_compact(100.0, 960.0);
         m0.height = Some(800.0);
         m0.vertical_origin = Some(700.0);
-        let mut m1 = rect_instance(200.0, 1000.0);
+        let mut m1 = rect_compact(200.0, 1000.0);
         m1.height = Some(1000.0);
         m1.vertical_origin = Some(900.0);
         let compatible = vec![Some(m0), Some(m1)];
-        let out = execute_schedule_for_masters(&plan, "ok", &compatible, &mut scratch).unwrap();
+        let out = synth_all(&plan, "ok", &compatible).unwrap();
         assert!((first_x(&out[0]) - 150.0).abs() < 1e-9);
         assert!((out[0].width - 980.0).abs() < 1e-9);
         assert!((out[0].height.unwrap() - 900.0).abs() < 1e-9);
@@ -763,16 +696,13 @@ mod tests {
         assert_eq!(out[0].width, out[1].width);
 
         let mismatched = vec![
-            Some(rect_instance(100.0, 960.0)),
-            Some(ir::GlyphInstance {
+            Some(rect_compact(100.0, 960.0)),
+            Some(CompactGlyph {
                 width: 960.0,
-                height: None,
-                vertical_origin: None,
-                contours: Vec::new(),
-                components: Vec::new(),
+                ..CompactGlyph::default()
             }),
         ];
-        assert!(execute_schedule_for_masters(&plan, "bad", &mismatched, &mut scratch).is_err());
+        assert!(validate_masters_for_synth(&plan, "bad", &mismatched).is_err());
     }
 
     #[test]
@@ -809,14 +739,8 @@ mod tests {
         let single_plan =
             build_synth_variation_plan(&axes, &[loc(&[(wght, 400.0)])], &[loc(&[(wght, 700.0)])])
                 .unwrap();
-        let mut scratch = SynthScratch::default();
-        let single_out = execute_schedule_for_masters(
-            &single_plan,
-            "single",
-            &[Some(rect_instance(120.0, 960.0))],
-            &mut scratch,
-        )
-        .unwrap();
+        let single_out =
+            synth_all(&single_plan, "single", &[Some(rect_compact(120.0, 960.0))]).unwrap();
         assert_eq!(first_x(&single_out[0]), 120.0);
 
         // Sparse glyph missing the origin master with 2+ remaining masters fails cleanly.
@@ -831,15 +755,14 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            execute_schedule_for_masters(
+            validate_masters_for_synth(
                 &full_plan,
                 "sparse_no_origin",
                 &[
-                    Some(rect_instance(50.0, 960.0)),
+                    Some(rect_compact(50.0, 960.0)),
                     None,
-                    Some(rect_instance(200.0, 960.0)),
+                    Some(rect_compact(200.0, 960.0)),
                 ],
-                &mut scratch,
             ),
             Err(Error::Synth(_))
         ));

@@ -4,6 +4,8 @@ mod metadata;
 
 use crate::error::{Error as IconError, Result as IconResult};
 use crate::space::{FontSpace, is_on_point_axes, to_ir_axes};
+use crate::synth::{SynthVariationPlan, prepare_glyph_synth};
+use crate::tt_convert::CompactGlyph;
 use fontdrasil::coords::NormalizedLocation;
 use fontdrasil::orchestration::{Access, AccessBuilder, Work};
 use fontdrasil::types::{Axes, GlyphName};
@@ -21,10 +23,8 @@ use metadata::{
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// Shared pre-lowered glyph outlines indexed by `[orig_glyph_idx][pool_master_idx]`.
-pub(crate) type MasterGlyphPool = Vec<Vec<Option<ir::GlyphInstance>>>;
-
-type MasterNormLocs = Arc<[(usize, NormalizedLocation)]>;
+/// Shared compact authored glyph outlines indexed by `[orig_glyph_idx][authored_master_idx]`.
+pub(crate) type MasterGlyphPool = Vec<Vec<Option<CompactGlyph>>>;
 
 /// Lightweight per-variant glyph descriptor referencing an entry in the shared `MasterGlyphPool`.
 #[derive(Clone, Debug)]
@@ -35,16 +35,23 @@ pub(crate) struct InMemoryGlyphSpec {
     pub codepoints: Vec<u32>,
 }
 
+#[derive(Debug)]
+struct SharedGlyphPool {
+    glyph_pool: Arc<MasterGlyphPool>,
+    master_norm_locs: Box<[(usize, NormalizedLocation)]>,
+    synth_plan: Option<Arc<SynthVariationPlan>>,
+    num_authored: usize,
+}
+
 /// Zero-disk `fontir::source::Source` pre-built once from a [`FontSpace`] and
-/// [`glyphs_reader::Font`], sharing pre-lowered `BezPath` master outlines across targets.
+/// [`glyphs_reader::Font`], sharing compact authored master outlines across targets and
+/// synthesizing derived masters on demand inside `fontir` glyph work.
 #[derive(Debug)]
 pub(crate) struct InMemoryFontSource {
     static_metadata: Mutex<Option<(StaticMetadata, GlyphOrder)>>,
     global_metrics: Mutex<Option<GlobalMetrics>>,
     features: Mutex<Option<FeatureSources>>,
-    glyph_specs: Mutex<Option<Vec<InMemoryGlyphSpec>>>,
-    glyph_pool: Mutex<Option<Arc<MasterGlyphPool>>>,
-    master_norm_locs: Mutex<Option<MasterNormLocs>>,
+    glyph_work: Mutex<Option<(Vec<InMemoryGlyphSpec>, SharedGlyphPool)>>,
     uses_default_gasp: bool,
 }
 
@@ -64,6 +71,7 @@ pub(crate) struct FontSourceBuildArgs<'a> {
     pub master_order: &'a [usize],
     pub total_masters: usize,
     pub glyph_pool: Arc<MasterGlyphPool>,
+    pub synth_plan: Option<Arc<SynthVariationPlan>>,
     pub glyph_specs: Vec<InMemoryGlyphSpec>,
     pub fea_content: String,
 }
@@ -78,6 +86,7 @@ impl InMemoryFontSource {
             master_order,
             total_masters,
             glyph_pool,
+            synth_plan,
             glyph_specs,
             fea_content,
         } = args;
@@ -117,16 +126,20 @@ impl InMemoryFontSource {
         } else {
             FeatureSources::single(FeaturesSource::from_string(fea_content))
         };
-        let master_norm_locs: Arc<[(usize, NormalizedLocation)]> =
+        let master_norm_locs: Box<[(usize, NormalizedLocation)]> =
             resolved.into_iter().map(|r| (r.pool_idx, r.nloc)).collect();
+        let shared_pool = SharedGlyphPool {
+            glyph_pool,
+            master_norm_locs,
+            synth_plan,
+            num_authored: master_order.len(),
+        };
 
         Ok(Self {
             static_metadata: Mutex::new(Some((static_metadata, glyph_order))),
             global_metrics: Mutex::new(Some(global_metrics)),
             features: Mutex::new(Some(features)),
-            glyph_specs: Mutex::new(Some(glyph_specs)),
-            glyph_pool: Mutex::new(Some(glyph_pool)),
-            master_norm_locs: Mutex::new(Some(master_norm_locs)),
+            glyph_work: Mutex::new(Some((glyph_specs, shared_pool))),
             uses_default_gasp,
         })
     }
@@ -171,9 +184,8 @@ impl Source for InMemoryFontSource {
     }
 
     fn create_glyph_ir_work(&self) -> Result<Vec<Box<IrWork>>, Error> {
-        let specs = take_once(&self.glyph_specs, "glyph specs")?;
-        let glyph_pool = take_once(&self.glyph_pool, "glyph pool")?;
-        let master_norm_locs = take_once(&self.master_norm_locs, "master normalized locations")?;
+        let (specs, shared) = take_once(&self.glyph_work, "glyph work")?;
+        let shared = Arc::new(shared);
         Ok(specs
             .into_iter()
             .map(|spec| {
@@ -182,8 +194,7 @@ impl Source for InMemoryFontSource {
                     orig_glyph_idx: spec.orig_glyph_idx,
                     export: spec.export,
                     codepoints: Mutex::new(Some(spec.codepoints)),
-                    glyph_pool: Arc::clone(&glyph_pool),
-                    master_norm_locs: Arc::clone(&master_norm_locs),
+                    shared: Arc::clone(&shared),
                 }) as Box<IrWork>
             })
             .collect())
@@ -273,8 +284,7 @@ struct InMemoryGlyphIrWork {
     orig_glyph_idx: usize,
     export: bool,
     codepoints: Mutex<Option<Vec<u32>>>,
-    glyph_pool: Arc<MasterGlyphPool>,
-    master_norm_locs: MasterNormLocs,
+    shared: Arc<SharedGlyphPool>,
 }
 
 impl Work<Context, WorkId, Error> for InMemoryGlyphIrWork {
@@ -292,10 +302,37 @@ impl Work<Context, WorkId, Error> for InMemoryGlyphIrWork {
         builder.codepoints = take_once(&self.codepoints, "glyph codepoints")?
             .into_iter()
             .collect();
-        let pool_masters = &self.glyph_pool[self.orig_glyph_idx];
-        for (pool_idx, norm_loc) in self.master_norm_locs.iter() {
-            if let Some(instance) = pool_masters.get(*pool_idx).and_then(Option::as_ref) {
-                builder.try_add_source(norm_loc, instance.clone())?;
+        let pool_masters = &self.shared.glyph_pool[self.orig_glyph_idx];
+        let num_authored = self.shared.num_authored;
+        let mut glyph_synth = None;
+        let mut out_coords = Vec::new();
+        for (pool_idx, norm_loc) in &self.shared.master_norm_locs {
+            if *pool_idx < num_authored {
+                if let Some(compact) = pool_masters.get(*pool_idx).and_then(Option::as_ref) {
+                    let instance = compact
+                        .to_instance()
+                        .map_err(|e| Error::InvalidEntry("glyph outline", e.to_string()))?;
+                    builder.try_add_source(norm_loc, instance)?;
+                }
+            } else {
+                let synth = if let Some(s) = glyph_synth.as_ref() {
+                    s
+                } else {
+                    let plan = self.shared.synth_plan.as_deref().ok_or_else(|| {
+                        Error::InvalidEntry(
+                            "synth plan",
+                            format!("missing synth plan for master index {pool_idx}"),
+                        )
+                    })?;
+                    let prepared =
+                        prepare_glyph_synth(plan, self.glyph_name.as_str(), pool_masters)
+                            .map_err(|e| Error::InvalidEntry("synth", e.to_string()))?;
+                    glyph_synth.insert(prepared)
+                };
+                let instance = synth
+                    .synthesize(*pool_idx - num_authored, &mut out_coords)
+                    .map_err(|e| Error::InvalidEntry("synth", e.to_string()))?;
+                builder.try_add_source(norm_loc, instance)?;
             }
         }
         context
@@ -432,7 +469,7 @@ versionMinor = 2;
         let mut space = FontSpace::default();
         let master_order = populate_space_from_source(&mut space, font).unwrap();
         let pool = Arc::new(vec![vec![
-            Some(ir::GlyphInstance::default());
+            Some(CompactGlyph::default());
             master_order.len()
         ]]);
         let specs = vec![InMemoryGlyphSpec {
@@ -449,6 +486,7 @@ versionMinor = 2;
             master_order: &master_order,
             total_masters: master_order.len(),
             glyph_pool: pool,
+            synth_plan: None,
             glyph_specs: specs,
             fea_content: String::new(),
         })
@@ -601,7 +639,7 @@ versionMinor = 2;
         let works = src.create_glyph_ir_work().unwrap();
         // `InMemoryFontSource` releases its own `glyph_pool` ref as soon as work items are created
         // so the pool can drop before `fontbe` backend serialization begins.
-        assert!(src.glyph_pool.lock().unwrap().is_none());
+        assert!(src.glyph_work.lock().unwrap().is_none());
         assert_eq!(works.len(), 1);
         let work = &works[0];
         let root = Context::new_root(Flags::default());
@@ -678,7 +716,7 @@ versionMinor = 2;
                 .into_iter()
                 .collect(),
         });
-        let pool = Arc::new(vec![vec![Some(ir::GlyphInstance::default()); 3]]);
+        let pool = Arc::new(vec![vec![Some(CompactGlyph::default()); 2]]);
         let specs = vec![InMemoryGlyphSpec {
             glyph_name: GlyphName::new(".notdef"),
             orig_glyph_idx: 0,
@@ -693,6 +731,7 @@ versionMinor = 2;
             master_order: &master_order,
             total_masters: 3,
             glyph_pool: pool,
+            synth_plan: None,
             glyph_specs: specs,
             fea_content: String::new(),
         })
@@ -730,7 +769,7 @@ versionMinor = 2;
             style_name: "Synth_0".into(),
             location: [(wght, DesignCoord::new(550.0))].into_iter().collect(),
         });
-        let pool = Arc::new(vec![vec![Some(ir::GlyphInstance::default()); 3]]);
+        let pool = Arc::new(vec![vec![Some(CompactGlyph::default()); 2]]);
         let mk_specs = || {
             vec![InMemoryGlyphSpec {
                 glyph_name: GlyphName::new(".notdef"),
@@ -747,6 +786,7 @@ versionMinor = 2;
             master_order: &master_order,
             total_masters: 3,
             glyph_pool: Arc::clone(&pool),
+            synth_plan: None,
             glyph_specs: mk_specs(),
             fea_content: String::new(),
         });
@@ -766,6 +806,7 @@ versionMinor = 2;
             master_order: &master_order,
             total_masters: 3,
             glyph_pool: pool,
+            synth_plan: None,
             glyph_specs: mk_specs(),
             fea_content: String::new(),
         });
@@ -843,7 +884,7 @@ versionMinor = 0;
             ..FontSpace::default()
         };
         let master_order = populate_space_from_source(&mut space, &font).unwrap();
-        let pool = Arc::new(vec![vec![Some(ir::GlyphInstance::default()); 4]]);
+        let pool = Arc::new(vec![vec![Some(CompactGlyph::default()); 4]]);
         let specs = vec![InMemoryGlyphSpec {
             glyph_name: GlyphName::new(".notdef"),
             orig_glyph_idx: 0,
@@ -858,12 +899,20 @@ versionMinor = 0;
             master_order: &master_order,
             total_masters: 4,
             glyph_pool: pool,
+            synth_plan: None,
             glyph_specs: specs,
             fea_content: String::new(),
         })
         .unwrap();
         assert_eq!(
-            src.master_norm_locs.lock().unwrap().as_ref().unwrap().len(),
+            src.glyph_work
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .1
+                .master_norm_locs
+                .len(),
             2
         );
         let (meta, _) = take_once(&src.static_metadata, "static metadata").unwrap();
@@ -877,7 +926,7 @@ versionMinor = 0;
 
         // Mapped point axis matches against its mapped design coordinate (100).
         space.axes[0].map = vec![[0.0, 100.0]];
-        let pool = Arc::new(vec![vec![Some(ir::GlyphInstance::default()); 4]]);
+        let pool = Arc::new(vec![vec![Some(CompactGlyph::default()); 4]]);
         let specs = vec![InMemoryGlyphSpec {
             glyph_name: GlyphName::new(".notdef"),
             orig_glyph_idx: 0,
@@ -892,17 +941,20 @@ versionMinor = 0;
             master_order: &master_order,
             total_masters: 4,
             glyph_pool: pool,
+            synth_plan: None,
             glyph_specs: specs,
             fea_content: String::new(),
         })
         .unwrap();
         assert_eq!(
             mapped_src
-                .master_norm_locs
+                .glyph_work
                 .lock()
                 .unwrap()
                 .as_ref()
                 .unwrap()
+                .1
+                .master_norm_locs
                 .len(),
             2
         );
@@ -944,6 +996,74 @@ versionMinor = 0;
         assert_eq!(
             got,
             vec![("Upright", 0.0), ("HalfSlant", -6.0), ("FullSlant", -12.0)]
+        );
+    }
+
+    #[test]
+    fn test_glyph_work_synthesizes_derived_masters_lazily() {
+        use crate::space::SourceLocation;
+        use crate::synth::build_synth_variation_plan;
+        use kurbo::BezPath;
+
+        let font = sample_two_master_font();
+        let wght = Tag::new(b"wght");
+        let mut space = FontSpace::default();
+        let master_order = populate_space_from_source(&mut space, &font).unwrap();
+        let axes = to_ir_axes(&space.axes).unwrap();
+        let source_locs: Vec<DesignLocation> =
+            space.sources.iter().map(|s| s.location.clone()).collect();
+        let synth_loc: DesignLocation = [(wght, DesignCoord::new(550.0))].into_iter().collect();
+        let synth_plan = Arc::new(
+            build_synth_variation_plan(&axes, &source_locs, std::slice::from_ref(&synth_loc))
+                .unwrap(),
+        );
+        space.sources.push(SourceLocation {
+            pool_idx: master_order.len(),
+            style_name: "Medium".into(),
+            location: synth_loc,
+        });
+
+        let rect = |x: f64| {
+            let mut p = BezPath::new();
+            p.move_to((x, 0.0));
+            p.line_to((x + 100.0, 0.0));
+            p.line_to((x + 100.0, 100.0));
+            p.close_path();
+            CompactGlyph::from_contours(1000.0, None, None, &[p])
+        };
+        let pool = Arc::new(vec![vec![Some(rect(100.0)), Some(rect(200.0))]]);
+        let specs = vec![InMemoryGlyphSpec {
+            glyph_name: GlyphName::new(".notdef"),
+            orig_glyph_idx: 0,
+            export: true,
+            codepoints: Vec::new(),
+        }];
+        let src = InMemoryFontSource::try_new(FontSourceBuildArgs {
+            source: &font,
+            diag_path: Path::new("out.ttf"),
+            family_name_override: None,
+            space: &space,
+            master_order: &master_order,
+            total_masters: 3,
+            glyph_pool: pool,
+            synth_plan: Some(synth_plan),
+            glyph_specs: specs,
+            fea_content: String::new(),
+        })
+        .unwrap();
+
+        let works = src.create_glyph_ir_work().unwrap();
+        let root = Context::new_root(Flags::default());
+        let ctx = root.copy_for_work(works[0].read_access(), works[0].write_access());
+        works[0].exec(&ctx).unwrap();
+
+        let glyph = root.get_glyph(".notdef");
+        assert_eq!(glyph.sources().len(), 3);
+        let mid_loc: NormalizedLocation = [(wght, NormalizedCoord::new(0.5))].into_iter().collect();
+        let mid = glyph.sources().get(&mid_loc).expect("synthesized master");
+        assert_eq!(
+            mid.contours[0].elements()[0],
+            kurbo::PathEl::MoveTo(kurbo::Point::new(150.0, 0.0))
         );
     }
 }

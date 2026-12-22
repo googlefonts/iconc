@@ -17,14 +17,13 @@ use crate::space::{
     validate_surviving_rule_axes,
 };
 use crate::synth::{
-    SynthScratch, build_synth_variation_plan, execute_schedule_for_masters,
-    prepare_synth_space_in_memory,
+    SynthVariationPlan, build_synth_variation_plan, prepare_synth_space_in_memory,
+    validate_masters_for_synth,
 };
-use crate::tt_convert::{CurveHandling, CurveMode, convert_glyph_masters};
+use crate::tt_convert::{CompactGlyph, CurveHandling, CurveMode, convert_glyph_masters};
 use font_types::Tag;
 use fontdrasil::coords::DesignLocation;
 use fontdrasil::types::Axes;
-use fontir::ir::GlyphInstance;
 use glyphs_reader::Font;
 use rayon::prelude::*;
 use regex::RegexSet;
@@ -84,7 +83,7 @@ struct TargetPrepContext<'a> {
 }
 
 struct ProcessedGlyph {
-    masters: Vec<Option<GlyphInstance>>,
+    masters: Vec<Option<CompactGlyph>>,
     curve_handling: Option<CurveHandling>,
 }
 
@@ -98,6 +97,7 @@ struct PoolStats {
 struct LoadedMasterPool {
     total_masters: usize,
     glyph_pool: Arc<MasterGlyphPool>,
+    synth_plan: Option<Arc<SynthVariationPlan>>,
     stats: PoolStats,
 }
 
@@ -155,7 +155,7 @@ where
     let synth_locs = prepare_synth_space_in_memory(&mut space)?;
 
     let t_pool = Instant::now();
-    let loaded = load_and_synthesize_master_pool(
+    let loaded = load_master_pool(
         &source,
         &space,
         &master_order,
@@ -168,7 +168,7 @@ where
         &t_total,
         "POOL",
         &format!(
-            "Loaded {} masters + synthesized {} masters across {}/{} glyphs in {:.2}s \
+            "Loaded {} authored masters (+{} derived on demand) across {}/{} glyphs in {:.2}s \
              (curves: {} quadratic, {} cubic for fontc)",
             num_authored,
             synth_locs.len(),
@@ -228,7 +228,7 @@ fn collect_needed_glyph_indices(
     Ok(needed)
 }
 
-fn load_and_synthesize_master_pool(
+fn load_master_pool(
     font: &Font,
     space: &FontSpace,
     master_order: &[usize],
@@ -246,31 +246,28 @@ fn load_and_synthesize_master_pool(
             .iter()
             .map(|s| s.location.clone())
             .collect();
-        Some(build_synth_variation_plan(
+        Some(Arc::new(build_synth_variation_plan(
             &axes,
             &source_locations,
             synth_locs,
-        )?)
+        )?))
     };
 
     let processed: Vec<ProcessedGlyph> = font
         .glyph_order
         .par_iter()
         .enumerate()
-        .map_init(SynthScratch::default, |scratch, (idx, glyph_name)| {
+        .map(|(idx, glyph_name)| {
             if !needed_glyphs[idx] {
                 return Ok(ProcessedGlyph {
                     masters: Vec::new(),
                     curve_handling: None,
                 });
             }
-            let (mut masters, curve_handling) =
+            let (masters, curve_handling) =
                 convert_glyph_masters(font, glyph_name.as_str(), master_order, curve_mode)?;
-            if let Some(synth) = synth_plan.as_ref() {
-                let synth_masters =
-                    execute_schedule_for_masters(synth, glyph_name.as_str(), &masters, scratch)?;
-                masters.reserve(synth_masters.len());
-                masters.extend(synth_masters.into_iter().map(Some));
+            if let Some(synth) = synth_plan.as_deref() {
+                validate_masters_for_synth(synth, glyph_name.as_str(), &masters)?;
             }
             Ok(ProcessedGlyph {
                 masters,
@@ -292,6 +289,7 @@ fn load_and_synthesize_master_pool(
     Ok(LoadedMasterPool {
         total_masters,
         glyph_pool: Arc::new(glyph_pool),
+        synth_plan,
         stats,
     })
 }
@@ -354,6 +352,7 @@ fn prepare_target_job(target: FontTargetSpec, ctx: &TargetPrepContext<'_>) -> Re
         master_order: ctx.master_order,
         total_masters: ctx.loaded.total_masters,
         glyph_pool: Arc::clone(&ctx.loaded.glyph_pool),
+        synth_plan: ctx.loaded.synth_plan.clone(),
         glyph_specs: glyphs,
         fea_content: features_fea,
     })?;

@@ -13,7 +13,7 @@ mod curves;
 use crate::error::{Error, Result};
 use fontir::ir::{GlyphInstance, GlyphPathBuilder};
 use glyphs_reader::{Font, Glyph, Layer, Node, NodeType, Shape};
-use kurbo::{Affine, BezPath, Point};
+use kurbo::{Affine, BezPath, PathEl, Point};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -106,14 +106,182 @@ struct MasterContour<'a> {
     nodes: &'a [Node],
 }
 
-/// Converts `glyph_name` directly into one `Option<GlyphInstance>` per entry in `master_indices`
+/// Compact path-element discriminant packed 1 byte per element in [`CompactGlyph`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum PathTag {
+    MoveTo,
+    LineTo,
+    QuadTo,
+    CurveTo,
+    ClosePath,
+    EndContour,
+}
+
+/// Compact flat representation of a converted master glyph outline.
+///
+/// Packs all contours into a single 1-byte tag slice and a flat `f64` coordinate slice, avoiding
+/// `kurbo::PathEl`'s 56-byte enum size and per-contour `Vec` allocations while preserving exact
+/// `f64` coordinates for on-demand synthesis and `fontir` lowering.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CompactGlyph {
+    pub width: f64,
+    pub height: Option<f64>,
+    pub vertical_origin: Option<f64>,
+    pub tags: Box<[PathTag]>,
+    pub coords: Box<[f64]>,
+}
+
+impl CompactGlyph {
+    pub(crate) fn from_contours(
+        width: f64,
+        height: Option<f64>,
+        vertical_origin: Option<f64>,
+        contours: &[BezPath],
+    ) -> Self {
+        let (tag_count, coord_count) =
+            contours.iter().fold((0usize, 0usize), |(t_acc, c_acc), c| {
+                let els = c.elements();
+                let coords: usize = els
+                    .iter()
+                    .map(|el| match el {
+                        PathEl::MoveTo(_) | PathEl::LineTo(_) => 2,
+                        PathEl::QuadTo(_, _) => 4,
+                        PathEl::CurveTo(_, _, _) => 6,
+                        PathEl::ClosePath => 0,
+                    })
+                    .sum();
+                (t_acc + els.len() + 1, c_acc + coords)
+            });
+
+        let mut tags = Vec::with_capacity(tag_count);
+        let mut coords = Vec::with_capacity(coord_count);
+        for contour in contours {
+            for &el in contour.elements() {
+                match el {
+                    PathEl::MoveTo(p0) => {
+                        tags.push(PathTag::MoveTo);
+                        coords.extend_from_slice(&[p0.x, p0.y]);
+                    }
+                    PathEl::LineTo(p0) => {
+                        tags.push(PathTag::LineTo);
+                        coords.extend_from_slice(&[p0.x, p0.y]);
+                    }
+                    PathEl::QuadTo(p0, p1) => {
+                        tags.push(PathTag::QuadTo);
+                        coords.extend_from_slice(&[p0.x, p0.y, p1.x, p1.y]);
+                    }
+                    PathEl::CurveTo(p0, p1, p2) => {
+                        tags.push(PathTag::CurveTo);
+                        coords.extend_from_slice(&[p0.x, p0.y, p1.x, p1.y, p2.x, p2.y]);
+                    }
+                    PathEl::ClosePath => tags.push(PathTag::ClosePath),
+                }
+            }
+            tags.push(PathTag::EndContour);
+        }
+        Self {
+            width,
+            height,
+            vertical_origin,
+            tags: tags.into_boxed_slice(),
+            coords: coords.into_boxed_slice(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_instance(inst: &GlyphInstance) -> Self {
+        Self::from_contours(
+            inst.width,
+            inst.height,
+            inst.vertical_origin,
+            &inst.contours,
+        )
+    }
+
+    pub(crate) fn to_instance(&self) -> Result<GlyphInstance> {
+        self.to_instance_with(self.width, self.height, self.vertical_origin, &self.coords)
+    }
+
+    pub(crate) fn to_instance_with(
+        &self,
+        width: f64,
+        height: Option<f64>,
+        vertical_origin: Option<f64>,
+        coords: &[f64],
+    ) -> Result<GlyphInstance> {
+        let contours = rebuild_contours(&self.tags, coords)?;
+        Ok(GlyphInstance {
+            width,
+            height,
+            vertical_origin,
+            contours,
+            components: Vec::new(),
+        })
+    }
+}
+
+fn rebuild_contours(tags: &[PathTag], coords: &[f64]) -> Result<Vec<BezPath>> {
+    let mut cursor = coords.iter().copied();
+    let contour_count = tags.iter().filter(|&&t| t == PathTag::EndContour).count();
+    let mut contours = Vec::with_capacity(contour_count);
+
+    for contour_tags in tags.split_inclusive(|&t| t == PathTag::EndContour) {
+        let Some((&PathTag::EndContour, body)) = contour_tags.split_last() else {
+            return Err(Error::Synth("Unterminated contour in compact glyph".into()));
+        };
+        if let Some(&first) = body.first()
+            && first != PathTag::MoveTo
+        {
+            return Err(Error::Synth(
+                "Compact glyph contour must begin with MoveTo".into(),
+            ));
+        }
+        let mut els = Vec::with_capacity(body.len());
+        for &tag in body {
+            els.push(match tag {
+                PathTag::MoveTo => PathEl::MoveTo(next_point(&mut cursor)?),
+                PathTag::LineTo => PathEl::LineTo(next_point(&mut cursor)?),
+                PathTag::QuadTo => {
+                    PathEl::QuadTo(next_point(&mut cursor)?, next_point(&mut cursor)?)
+                }
+                PathTag::CurveTo => PathEl::CurveTo(
+                    next_point(&mut cursor)?,
+                    next_point(&mut cursor)?,
+                    next_point(&mut cursor)?,
+                ),
+                PathTag::ClosePath => PathEl::ClosePath,
+                PathTag::EndContour => {
+                    return Err(Error::Synth("Unexpected contour boundary".into()));
+                }
+            });
+        }
+        contours.push(BezPath::from_vec(els));
+    }
+
+    if cursor.next().is_some() {
+        return Err(Error::Synth("Unconsumed compact glyph coordinates".into()));
+    }
+    Ok(contours)
+}
+
+fn next_point(cursor: &mut impl Iterator<Item = f64>) -> Result<Point> {
+    let (Some(x), Some(y)) = (cursor.next(), cursor.next()) else {
+        return Err(Error::Synth(
+            "Insufficient compact glyph coordinates".into(),
+        ));
+    };
+    Ok(Point::new(x, y))
+}
+
+/// Converts `glyph_name` directly into one `Option<CompactGlyph>` per entry in `master_indices`
 /// (already ordered by `master_indices`), without intermediate glyph-object allocations.
 pub(crate) fn convert_glyph_masters(
     source: &Font,
     glyph_name: &str,
     master_indices: &[usize],
     mode: CurveMode,
-) -> Result<(Vec<Option<GlyphInstance>>, CurveHandling)> {
+) -> Result<(Vec<Option<CompactGlyph>>, CurveHandling)> {
     let glyph = source.glyphs.get(glyph_name).ok_or_else(|| {
         Error::InvalidConfig(format!(
             "Glyph '{glyph_name}' listed in glyph order not found in glyphs"
@@ -140,13 +308,7 @@ pub(crate) fn convert_glyph_masters(
         .into_iter()
         .zip(contours_out)
         .map(|(slot, contours)| {
-            slot.map(|m| GlyphInstance {
-                width: m.width,
-                height: m.height,
-                vertical_origin: None,
-                contours,
-                components: Vec::new(),
-            })
+            slot.map(|m| CompactGlyph::from_contours(m.width, m.height, None, &contours))
         })
         .collect();
     Ok((instances, handling))
@@ -554,7 +716,10 @@ fn push_node(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kurbo::PathEl;
+
+    fn to_inst(slot: &Option<CompactGlyph>) -> GlyphInstance {
+        slot.as_ref().unwrap().to_instance().unwrap()
+    }
 
     fn test_font(glyphs_plist: &str) -> Font {
         let plist = format!(
@@ -620,7 +785,7 @@ versionMinor = 0;
             convert_glyph_masters(&font, "comp_alias", &[1, 0], CurveMode::Builtin).unwrap();
         assert_eq!(handling_b, CurveHandling::Quadratic);
         assert_eq!(insts_b.len(), 2);
-        let m0 = insts_b[1].as_ref().unwrap();
+        let m0 = to_inst(&insts_b[1]);
         assert_eq!(m0.contours.len(), 1, "open contour must be dropped");
         assert!(m0.components.is_empty(), "components must be flattened");
         assert!(
@@ -643,7 +808,7 @@ versionMinor = 0;
         let (insts_f, handling_f) =
             convert_glyph_masters(&font, "base", &[0, 1], CurveMode::Fontc).unwrap();
         assert_eq!(handling_f, CurveHandling::Cubic);
-        let m0_f = insts_f[0].as_ref().unwrap();
+        let m0_f = to_inst(&insts_f[0]);
         assert!(
             m0_f.contours[0]
                 .elements()
@@ -680,7 +845,7 @@ versionMinor = 0;
         let (insts, handling) =
             convert_glyph_masters(&font, "mixed", &[0, 1], CurveMode::Builtin).unwrap();
         assert_eq!(handling, CurveHandling::Quadratic);
-        let m0 = insts[0].as_ref().unwrap();
+        let m0 = to_inst(&insts[0]);
         assert_eq!(m0.contours.len(), 2);
         assert!(
             m0.contours[0]
@@ -712,7 +877,7 @@ versionMinor = 0;
         let (insts, handling) =
             convert_glyph_masters(&font, "tt_only", &[0, 1], CurveMode::Fontc).unwrap();
         assert_eq!(handling, CurveHandling::Quadratic);
-        let m0 = insts[0].as_ref().unwrap();
+        let m0 = to_inst(&insts[0]);
         assert_eq!(
             m0.contours[0].elements()[0],
             PathEl::MoveTo(Point::new(100.25, 100.75))
@@ -794,7 +959,8 @@ versionMinor = 0;
         let (insts, handling) =
             convert_glyph_masters(&font, "split_and_line", &[0, 1], CurveMode::Builtin).unwrap();
         assert_eq!(handling, CurveHandling::Quadratic);
-        let elems = insts[0].as_ref().unwrap().contours[0].elements();
+        let inst = to_inst(&insts[0]);
+        let elems = inst.contours[0].elements();
         assert!(
             elems
                 .iter()
@@ -828,7 +994,7 @@ versionMinor = 0;
             convert_glyph_masters(&font, "top", &[0, 1], CurveMode::Builtin).unwrap();
         assert_eq!(handling, CurveHandling::Quadratic);
         assert!(insts[1].is_none(), "missing master layer must produce None");
-        let m0 = insts[0].as_ref().unwrap();
+        let m0 = to_inst(&insts[0]);
         assert_eq!(
             m0.contours[0].elements()[0],
             PathEl::MoveTo(Point::new(220.0, 240.0))
@@ -904,7 +1070,7 @@ versionMinor = 0;
             PathEl::ClosePath,
         ];
         assert_eq!(
-            pure[0].as_ref().unwrap().contours[0].elements(),
+            to_inst(&pure[0]).contours[0].elements(),
             expected_off3.as_slice()
         );
 
@@ -912,8 +1078,8 @@ versionMinor = 0;
             convert_glyph_masters(&font, "mixed_off", &[0, 1], CurveMode::Builtin).unwrap();
         let (mixed_f, _) =
             convert_glyph_masters(&font, "mixed_off", &[0, 1], CurveMode::Fontc).unwrap();
-        let mb = mixed_b[0].as_ref().unwrap();
-        let mf = mixed_f[0].as_ref().unwrap();
+        let mb = to_inst(&mixed_b[0]);
+        let mf = to_inst(&mixed_f[0]);
         assert_eq!(mb.contours[0].elements(), mf.contours[0].elements());
         assert_eq!(mb.contours[1].elements(), expected_off3.as_slice());
         assert_eq!(mb.contours[2].elements(), mf.contours[2].elements());
@@ -923,11 +1089,11 @@ versionMinor = 0;
         let (mismatched_b, _) =
             convert_glyph_masters(&font, "mismatched_off", &[0, 1], CurveMode::Builtin).unwrap();
         assert_eq!(
-            mismatched_b[0].as_ref().unwrap().contours[0].elements(),
+            to_inst(&mismatched_b[0]).contours[0].elements(),
             expected_off3.as_slice()
         );
         assert_eq!(
-            mismatched_b[1].as_ref().unwrap().contours[0].elements(),
+            to_inst(&mismatched_b[1]).contours[0].elements(),
             mf.contours[2].elements()
         );
     }
@@ -965,7 +1131,7 @@ versionMinor = 0;
         let (one_off, _) =
             convert_glyph_masters(&font, "one_off_curve", &[0], CurveMode::Builtin).unwrap();
         assert_eq!(
-            one_off[0].as_ref().unwrap().contours[0].elements(),
+            to_inst(&one_off[0]).contours[0].elements(),
             &[
                 PathEl::MoveTo(Point::new(0.0, 0.0)),
                 PathEl::QuadTo(Point::new(200.0, 400.0), Point::new(400.0, 0.0)),
@@ -982,5 +1148,68 @@ versionMinor = 0;
             convert_glyph_masters(&font, "line_with_off", &[0], CurveMode::Builtin),
             Err(Error::Parse(_))
         ));
+    }
+
+    #[test]
+    fn test_compact_glyph_roundtrip_and_malformed_guards() {
+        let mut c1 = BezPath::new();
+        c1.move_to((10.0, 20.0));
+        c1.line_to((30.0, 40.0));
+        c1.quad_to((50.0, 60.0), (70.0, 80.0));
+        c1.curve_to((90.0, 100.0), (110.0, 120.0), (130.0, 140.0));
+        c1.close_path();
+        let c2 = BezPath::new();
+        let mut c3 = BezPath::new();
+        c3.move_to((1.5, 2.5));
+        c3.line_to((3.5, 4.5));
+        let orig = GlyphInstance {
+            width: 960.0,
+            height: Some(800.0),
+            vertical_origin: Some(720.0),
+            contours: vec![c1, c2, c3],
+            components: Vec::new(),
+        };
+        let compact = CompactGlyph::from_instance(&orig);
+        let roundtrip = compact.to_instance().unwrap();
+        assert_eq!(roundtrip.width, orig.width);
+        assert_eq!(roundtrip.height, orig.height);
+        assert_eq!(roundtrip.vertical_origin, orig.vertical_origin);
+        assert_eq!(roundtrip.contours.len(), 3);
+        for (a, b) in roundtrip.contours.iter().zip(&orig.contours) {
+            assert_eq!(a.elements(), b.elements());
+        }
+
+        // Empty glyph round-trips cleanly with zero tags/coords.
+        let empty = CompactGlyph::default();
+        assert!(empty.to_instance().unwrap().contours.is_empty());
+
+        // Malformed compact buffers return Err instead of panicking.
+        let unterminated = CompactGlyph {
+            tags: Box::from([PathTag::MoveTo]),
+            coords: Box::from([1.0, 2.0]),
+            ..CompactGlyph::default()
+        };
+        assert!(unterminated.to_instance().is_err());
+
+        let short_coords = CompactGlyph {
+            tags: Box::from([PathTag::MoveTo, PathTag::EndContour]),
+            coords: Box::from([1.0]),
+            ..CompactGlyph::default()
+        };
+        assert!(short_coords.to_instance().is_err());
+
+        let missing_move_to = CompactGlyph {
+            tags: Box::from([PathTag::ClosePath, PathTag::EndContour]),
+            coords: Box::default(),
+            ..CompactGlyph::default()
+        };
+        assert!(missing_move_to.to_instance().is_err());
+
+        let extra_coords = CompactGlyph {
+            tags: Box::from([PathTag::MoveTo, PathTag::EndContour]),
+            coords: Box::from([1.0, 2.0, 3.0]),
+            ..CompactGlyph::default()
+        };
+        assert!(extra_coords.to_instance().is_err());
     }
 }

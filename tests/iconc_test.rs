@@ -635,7 +635,8 @@ fn test_prep_gasp_mvar_metadata_and_first_class_clone_of() {
             .any(|s| s.contains("AltIcons"))
     );
 
-    // Selecting ONLY the clone target emits only the clone (and bit-identical to the paired build).
+    // Selecting ONLY the clone target emits only the clone (and bit-identical to the paired build,
+    // ignoring `head.modified` and `head.checksum_adjustment` if the wall clock ticks a second).
     let clone_only = compile_targets(vec!["alt".to_owned()]);
     assert_eq!(clone_only.len(), 1);
     assert_eq!(clone_only[0].label, "alt");
@@ -643,7 +644,34 @@ fn test_prep_gasp_mvar_metadata_and_first_class_clone_of() {
         clone_only[0].output_path,
         Path::new("OUT/AltIcons[wght].ttf")
     );
-    assert_eq!(clone_only[0].bytes, clone.bytes);
+    let clone_only_ref = FontRef::new(&clone_only[0].bytes).expect("parse clone_only font");
+    let tags_a: Vec<Tag> = clone_ref
+        .table_directory
+        .table_records()
+        .iter()
+        .map(|r| r.tag.get())
+        .collect();
+    let tags_b: Vec<Tag> = clone_only_ref
+        .table_directory
+        .table_records()
+        .iter()
+        .map(|r| r.tag.get())
+        .collect();
+    assert_eq!(tags_a, tags_b);
+    for tag in tags_a {
+        let mut a = clone_ref.table_data(tag).unwrap().as_bytes().to_vec();
+        let mut b = clone_only_ref.table_data(tag).unwrap().as_bytes().to_vec();
+        if tag == Tag::new(b"head") {
+            a[8..12].fill(0);
+            b[8..12].fill(0);
+            a[28..36].fill(0);
+            b[28..36].fill(0);
+        }
+        assert_eq!(
+            a, b,
+            "table {tag} differed between paired and clone-only build"
+        );
+    }
 }
 
 #[test]
