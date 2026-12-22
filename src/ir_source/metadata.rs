@@ -21,8 +21,8 @@ use write_fonts::tables::gasp::GaspRange;
 use write_fonts::tables::os2::SelectionFlags;
 use write_fonts::types::{NameId, Tag};
 
-const NONHINTING_GASP_MAX_PPEM: u16 = 0xFFFF;
-const NONHINTING_GASP_BEHAVIOR: GaspRangeBehavior = GaspRangeBehavior::from_bits_truncate(0x000F);
+const NONHINTING_GASP_MAX_PPEM: u16 = u16::MAX;
+const NONHINTING_GASP_BEHAVIOR: GaspRangeBehavior = GaspRangeBehavior::all();
 
 pub(super) fn default_design_location(axes: &Axes) -> DesignLocation {
     axes.iter()

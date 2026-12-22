@@ -4,6 +4,8 @@ use crate::compiler::BuiltFont;
 use crate::error::{Error, Result};
 use crate::pipeline::CloneTargetSpec;
 use font_types::{NameId, Tag};
+use read_fonts::tables::cmap::PlatformId;
+use read_fonts::tables::glyf::bytecode::Opcode;
 use read_fonts::tables::name::{Encoding, MacRomanMapping};
 use read_fonts::{FontRef, TableProvider};
 use std::cmp::Reverse;
@@ -12,9 +14,57 @@ use write_fonts::FontBuilder;
 use write_fonts::from_obj::ToOwnedTable;
 use write_fonts::tables::name::{Name, NameRecord};
 
+// OpenType `name` table Windows encoding & language IDs (not yet typed enums in `read-fonts`).
+const WINDOWS_ENCODING_UNICODE_BMP: u16 = 1;
+const WINDOWS_ENCODING_UNICODE_FULL: u16 = 10;
+const WINDOWS_LANG_ENGLISH_US: u16 = 0x0409;
+
+// `SCANCTRL` operand: bit 8 (always enable dropout control below threshold) + threshold 255 = 511.
+const SCANCTRL_DROPOUT_ALL_SIZES: [u8; 2] = 0x01FF_u16.to_be_bytes();
+// `SCANTYPE` operand: smart dropout control, excluding stubs.
+const SCANTYPE_SMART_NO_STUBS: u8 = 4;
+
 /// Non-hinting TrueType `prep` bytecode (`PUSHW_1 511, SCANCTRL, PUSHB_1 4, SCANTYPE`).
 /// Matches `gftools.fix.fix_nonhinting_font`.
-const NONHINTING_PREP_BYTES: [u8; 7] = [0xB8, 0x01, 0xFF, 0x85, 0xB0, 0x04, 0x8D];
+const NONHINTING_PREP_BYTES: [u8; 7] = [
+    Opcode::PUSHW000 as u8,
+    SCANCTRL_DROPOUT_ALL_SIZES[0],
+    SCANCTRL_DROPOUT_ALL_SIZES[1],
+    Opcode::SCANCTRL as u8,
+    Opcode::PUSHB000 as u8,
+    SCANTYPE_SMART_NO_STUBS,
+    Opcode::SCANTYPE as u8,
+];
+
+/// Selection order when locating the canonical family name record for `clone_of` rewriting.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+enum NameRecordPriority {
+    WindowsUnicodeBmpEnUs,
+    WindowsUnicodeFullEnUs,
+    WindowsEnUs,
+    WindowsAny,
+    UnicodeAny,
+    Other,
+}
+
+fn name_record_priority(record: &NameRecord) -> NameRecordPriority {
+    match (
+        PlatformId::new(record.platform_id),
+        record.encoding_id,
+        record.language_id,
+    ) {
+        (PlatformId::Windows, WINDOWS_ENCODING_UNICODE_BMP, WINDOWS_LANG_ENGLISH_US) => {
+            NameRecordPriority::WindowsUnicodeBmpEnUs
+        }
+        (PlatformId::Windows, WINDOWS_ENCODING_UNICODE_FULL, WINDOWS_LANG_ENGLISH_US) => {
+            NameRecordPriority::WindowsUnicodeFullEnUs
+        }
+        (PlatformId::Windows, _, WINDOWS_LANG_ENGLISH_US) => NameRecordPriority::WindowsEnUs,
+        (PlatformId::Windows, _, _) => NameRecordPriority::WindowsAny,
+        (PlatformId::Unicode, _, _) => NameRecordPriority::UnicodeAny,
+        _ => NameRecordPriority::Other,
+    }
+}
 
 /// Finalizes a compiled `.ttf` and any requested first-class rename clones in a single parse pass,
 /// injecting `NONHINTING_PREP_BYTES` when `add_nonhinting_prep` is `true`.
@@ -80,14 +130,7 @@ fn build_clone_fonts(
             .name_record
             .iter()
             .filter(|r| r.name_id == id)
-            .min_by_key(|r| match (r.platform_id, r.encoding_id, r.language_id) {
-                (3, 1, 0x0409) => 0,
-                (3, 10, 0x0409) => 1,
-                (3, _, 0x0409) => 2,
-                (3, _, _) => 3,
-                (0, _, _) => 4,
-                _ => 5,
-            })
+            .min_by_key(|r| name_record_priority(r))
             .map(|r| r.string.as_str())
     };
     // Prefer unlinked ID 16 over style-linked ID 1 so non-RIBBI defaults (e.g. ID 1 = "My Icons

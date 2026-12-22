@@ -120,8 +120,15 @@ pub(crate) fn remove_axes_in_memory(space: &mut FontSpace, axis_tags: &[Tag]) ->
     Ok(())
 }
 
-fn default_match_rank(loc: &DesignLocation, dropped_defaults: &[(Tag, f64)]) -> u8 {
-    let mut rank = 2; // 0 = none, 1 = near (<= epsilon), 2 = exact
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+enum DefaultMatch {
+    None,
+    Near,
+    Exact,
+}
+
+fn default_match_rank(loc: &DesignLocation, dropped_defaults: &[(Tag, f64)]) -> DefaultMatch {
+    let mut rank = DefaultMatch::Exact;
     for &(tag, default_design) in dropped_defaults {
         let Some(coord) = loc.get(tag) else {
             continue;
@@ -129,9 +136,9 @@ fn default_match_rank(loc: &DesignLocation, dropped_defaults: &[(Tag, f64)]) -> 
         let val = coord.to_f64();
         if val != default_design {
             if (val - default_design).abs() <= LOCATION_EPSILON {
-                rank = 1;
+                rank = DefaultMatch::Near;
             } else {
-                return 0;
+                return DefaultMatch::None;
             }
         }
     }
@@ -149,7 +156,7 @@ fn select_dropped_axis_indices<T>(
     loc_ref: impl Fn(&T) -> &DesignLocation,
 ) -> Result<Vec<usize>> {
     let mut seen: HashMap<DesignLocation, usize> = HashMap::with_capacity(items.len());
-    let mut groups: Vec<(usize, u8)> = Vec::new();
+    let mut groups: Vec<(usize, DefaultMatch)> = Vec::new();
     for (idx, item) in items.iter().enumerate() {
         let loc = loc_ref(item);
         let rank = default_match_rank(loc, dropped_defaults);
@@ -166,7 +173,7 @@ fn select_dropped_axis_indices<T>(
             Entry::Occupied(_) => {}
         }
     }
-    if require_default && groups.iter().any(|&(_, rank)| rank == 0) {
+    if require_default && groups.iter().any(|&(_, rank)| rank == DefaultMatch::None) {
         return Err(Error::InvalidConfig(format_missing_default_error(
             dropped_defaults,
         )));
