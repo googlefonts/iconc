@@ -187,7 +187,7 @@ fn take_and_strip_axes<T>(
     items: Vec<T>,
     indices: Vec<usize>,
     dropped_set: &HashSet<Tag>,
-    mut loc_mut: impl FnMut(&mut T) -> &mut DesignLocation,
+    loc_mut: impl Fn(&mut T) -> &mut DesignLocation,
 ) -> Vec<T> {
     let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
     indices

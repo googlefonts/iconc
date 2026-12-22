@@ -425,23 +425,21 @@ pub(crate) fn filter_off_point_axis_masters(
     space: &mut FontSpace,
     excluded_axes: &[Tag],
 ) -> Result<()> {
-    let mut point_axes: Vec<(Tag, f64)> = Vec::new();
-    for axis in &space.axes {
-        if axis.min != axis.max {
-            continue;
-        }
-        let tag = parse_tag(&axis.tag)?;
-        if excluded_axes.contains(&tag) {
-            continue;
-        }
-        point_axes.push((tag, axis_default_design_coord(axis)?));
+    let point_axes: Vec<(Tag, f64)> = space
+        .axes
+        .iter()
+        .filter(|axis| axis.min == axis.max)
+        .filter_map(|axis| match parse_tag(&axis.tag) {
+            Ok(tag) if excluded_axes.contains(&tag) => None,
+            Ok(tag) => Some(axis_default_design_coord(axis).map(|coord| (tag, coord))),
+            Err(err) => Some(Err(err)),
+        })
+        .collect::<Result<_>>()?;
+    if !point_axes.is_empty() {
+        space
+            .sources
+            .retain(|src| is_on_point_axes(&src.location, &point_axes));
     }
-    if point_axes.is_empty() {
-        return Ok(());
-    }
-    space
-        .sources
-        .retain(|src| is_on_point_axes(&src.location, &point_axes));
     Ok(())
 }
 
@@ -460,24 +458,27 @@ pub(crate) fn to_ir_variations(
     rules: &[SpaceRule],
     axes: &Axes,
 ) -> std::result::Result<Option<VariableFeature>, IrError> {
-    let mut ir_rules = Vec::with_capacity(rules.len());
-    for rule in rules {
-        let Some(cond_set) = build_condition_set(&rule.conditions, axes)? else {
-            continue;
-        };
-        let substitutions = rule
-            .substitutions
-            .iter()
-            .map(|(replace, with)| Substitution {
-                replace: replace.clone(),
-                with: with.clone(),
-            })
-            .collect();
-        ir_rules.push(IrRule {
-            conditions: vec![cond_set],
-            substitutions,
-        });
-    }
+    let ir_rules: Vec<IrRule> = rules
+        .iter()
+        .filter_map(|rule| match build_condition_set(&rule.conditions, axes) {
+            Ok(Some(cond_set)) => {
+                let substitutions = rule
+                    .substitutions
+                    .iter()
+                    .map(|(replace, with)| Substitution {
+                        replace: replace.clone(),
+                        with: with.clone(),
+                    })
+                    .collect();
+                Some(Ok(IrRule {
+                    conditions: vec![cond_set],
+                    substitutions,
+                }))
+            }
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        })
+        .collect::<std::result::Result<_, _>>()?;
     if ir_rules.is_empty() {
         return Ok(None);
     }

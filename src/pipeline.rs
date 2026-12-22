@@ -443,7 +443,7 @@ fn resolve_target_rules(
         target_space
             .rules
             .retain(|rule| !rule.substitutions.is_empty());
-        clamp_space_rules(&mut target_space.rules, &ir_axes)?;
+        target_space.rules = clamp_space_rules(std::mem::take(&mut target_space.rules), &ir_axes)?;
     }
 
     if !auto_rules.is_empty() {
@@ -489,7 +489,7 @@ fn resolve_target_rules(
                 &active_manual_bases,
             )?);
         }
-        clamp_space_rules(&mut combined, &ir_axes)?;
+        let mut combined = clamp_space_rules(combined, &ir_axes)?;
         combined.extend(std::mem::take(&mut target_space.rules));
         target_space.rules = combined;
     }
@@ -497,16 +497,17 @@ fn resolve_target_rules(
     Ok(())
 }
 
-fn clamp_space_rules(rules: &mut Vec<SpaceRule>, axes: &Axes) -> Result<()> {
-    let mut kept = Vec::with_capacity(rules.len());
-    for mut rule in std::mem::take(rules) {
-        if let Some(conditions) = clamp_conditions_to_axes(&rule.conditions, axes)? {
-            rule.conditions = conditions;
-            kept.push(rule);
-        }
-    }
-    *rules = kept;
-    Ok(())
+fn clamp_space_rules(rules: Vec<SpaceRule>, axes: &Axes) -> Result<Vec<SpaceRule>> {
+    rules
+        .into_iter()
+        .filter_map(
+            |rule| match clamp_conditions_to_axes(&rule.conditions, axes) {
+                Ok(Some(conditions)) => Some(Ok(SpaceRule { conditions, ..rule })),
+                Ok(None) => None,
+                Err(err) => Some(Err(err)),
+            },
+        )
+        .collect()
 }
 
 fn resolve_drop_axes(raw_axes: &[String]) -> Result<Vec<Tag>> {

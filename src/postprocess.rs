@@ -283,19 +283,11 @@ fn rewrite_unique_id(
     new_ps: &str,
 ) -> Option<String> {
     let rreplace_best = |segment: &str| -> Option<String> {
-        let mut best: Option<(usize, &str, &str)> = None;
-        for (old, new) in [(old_ps, new_ps), (old_family, new_family)] {
-            if !old.is_empty()
-                && old != new
-                && let Some(pos) = segment.rfind(old)
-                && best.is_none_or(|(best_pos, best_old, _)| {
-                    (pos + old.len(), old.len()) > (best_pos + best_old.len(), best_old.len())
-                })
-            {
-                best = Some((pos, old, new));
-            }
-        }
-        let (pos, old, new) = best?;
+        let (pos, old, new) = [(old_ps, new_ps), (old_family, new_family)]
+            .into_iter()
+            .filter(|&(old, new)| !old.is_empty() && old != new)
+            .filter_map(|(old, new)| segment.rfind(old).map(|pos| (pos, old, new)))
+            .min_by_key(|&(pos, old, _)| (Reverse(pos + old.len()), Reverse(old.len())))?;
         Some(format!(
             "{}{}{}",
             &segment[..pos],

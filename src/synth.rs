@@ -352,27 +352,32 @@ fn rebuild_glyph_instance(
     interp_vert_origin: bool,
 ) -> Result<ir::GlyphInstance> {
     let mut cursor = vals.iter().copied();
-    let mut contours = Vec::with_capacity(template.contours.len());
-    for contour in &template.contours {
-        let elements = contour.elements();
-        let mut els = Vec::with_capacity(elements.len());
-        for el in elements {
-            els.push(match el {
-                PathEl::MoveTo(_) => PathEl::MoveTo(next_point(&mut cursor)?),
-                PathEl::LineTo(_) => PathEl::LineTo(next_point(&mut cursor)?),
-                PathEl::QuadTo(_, _) => {
-                    PathEl::QuadTo(next_point(&mut cursor)?, next_point(&mut cursor)?)
-                }
-                PathEl::CurveTo(_, _, _) => PathEl::CurveTo(
-                    next_point(&mut cursor)?,
-                    next_point(&mut cursor)?,
-                    next_point(&mut cursor)?,
-                ),
-                PathEl::ClosePath => PathEl::ClosePath,
-            });
-        }
-        contours.push(BezPath::from_vec(els));
-    }
+    let contours: Vec<BezPath> = template
+        .contours
+        .iter()
+        .map(|contour| {
+            let els = contour
+                .elements()
+                .iter()
+                .map(|el| {
+                    Ok(match el {
+                        PathEl::MoveTo(_) => PathEl::MoveTo(next_point(&mut cursor)?),
+                        PathEl::LineTo(_) => PathEl::LineTo(next_point(&mut cursor)?),
+                        PathEl::QuadTo(_, _) => {
+                            PathEl::QuadTo(next_point(&mut cursor)?, next_point(&mut cursor)?)
+                        }
+                        PathEl::CurveTo(_, _, _) => PathEl::CurveTo(
+                            next_point(&mut cursor)?,
+                            next_point(&mut cursor)?,
+                            next_point(&mut cursor)?,
+                        ),
+                        PathEl::ClosePath => PathEl::ClosePath,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(BezPath::from_vec(els))
+        })
+        .collect::<Result<_>>()?;
 
     let width = cursor
         .next()
