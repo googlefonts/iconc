@@ -124,17 +124,15 @@ pub(crate) fn generate_ligatures_fea<S: AsRef<str>>(
         let target = resolve_alias_chain(first_target, max_hops, |k| {
             normalized_aliases.get(k).map(Cow::as_ref)
         })?;
-        if target == norm_alias.as_ref() {
-            return None;
-        }
-        let resolved_target = glyph_set
-            .get(target)
-            .copied()
-            .filter(|name| is_valid_fea_glyph_name(name))?;
-        Some((
-            expand_ligature_tokens(alias, true, use_digit_prefix),
-            resolved_target,
-        ))
+        (target != norm_alias.as_ref()
+            && is_valid_fea_glyph_name(target)
+            && glyph_set.contains(target))
+        .then(|| {
+            (
+                expand_ligature_tokens(alias, true, use_digit_prefix),
+                target,
+            )
+        })
     });
 
     // `write_fonts::LigatureSubBuilder` sorts each `LigatureSet` by descending component count and

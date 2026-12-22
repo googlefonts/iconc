@@ -211,16 +211,11 @@ surviving point axes (`min == max`), masters (authored or synthesized) whose
 coordinate differs from the axis's default design coordinate by more than `1e-9`
 are filtered out after synthesis (both before per-target `drop_axes` on other
 axes and when building IR sources). Compilation requires an **authored** master
-(not synthesized) at the combined default design location across all surviving
-axes—selecting exact coordinates first, then the first within `1e-9` per axis—or
-fails with `Error::Fontc` (reporting `No default master`). **Every** master
-(authored or synthesized) within `1e-9` per axis of that default is snapped to
-exact normalized `0.0`, so duplicate near-default masters collapse to `0.0` and
-fail with `DuplicateLocation` in IR on any shared glyph instead of forming
-spurious near-zero regions, while default global metrics come solely from the
-chosen default master. Unknown or duplicate padded `axes[]` tags and duplicate
-padded `source.axes` tags are rejected, and output axis order follows
-`source.axes`. Each entry defines one variable axis:
+(not synthesized) at the exact combined default design location across all
+surviving axes, or fails with `Error::Fontc` (reporting `No default master`).
+Unknown or duplicate padded `axes[]` tags and duplicate padded `source.axes`
+tags are rejected, and output axis order follows `source.axes`. Each entry
+defines one variable axis:
 
 ```json
 {
@@ -281,11 +276,9 @@ earlier mapping within `1e-9` per axis in design space are skipped (and matching
 ```
 
 `iconc` synthesizes intermediate masters once (before per-target `drop_axes`)
-via `VariationModel` so output fonts remain `avar` v1 compatible. Every source
-master within `1e-9` per axis of the default design location is snapped to exact
-`0.0` and deduplicated (preferring an exact default over a near match). When
-more than one unique source location remains, synthesis requires a source master
-at that default location, failing with `Error::Synth` if none exists or if no
+via `VariationModel` so output fonts remain `avar` v1 compatible. When more than
+one unique source location remains, synthesis requires a source master at the
+exact default location, failing with `Error::Synth` if none exists or if no
 source master supports a target location.
 
 ### `rules`
@@ -368,17 +361,14 @@ then first alias in manifest order:
   are not traversed by alias chains). Remaining keys and all target values
   normalize leading digits (`10k` -> `_10k`); after dropping excluded aliases,
   on a `10k`/`_10k` key collision the first entry wins before checking target
-  existence or cycles. Normalized leading-digit targets match exported `_10k`
-  first (when both `_10k` and `10k` are exported, `_10k` wins the merged
-  codepoints and `10k` keeps its own source Unicode or stays unencoded), falling
-  back to unprefixed `10k` (excluding single-byte ASCII/empty) for `.nam`/`cmap`
-  codepoint merging only; `rlig` ligatures emit only for exported `_10k` (since
-  unprefixed leading-digit glyph names are skipped by the `fea-rs` token check
-  above). Transitive chains are resolved (cycles ignored; an excluded
-  intermediate is dropped before resolution so upstream aliases stop at it and
-  do not reach downstream targets). Both codepoints (from `.nam`) and eligible
-  ligature sequences for `alias_name` are merged onto the canonical glyph
-  (ineligible alias names still merge `.nam` codepoints unless empty or
+  existence or cycles. Normalized leading-digit targets match exported `_10k` by
+  exact name (unprefixed quoted `10k` is skipped for normalized `.nam`/alias
+  matching and retains its own source Unicode or stays unencoded without
+  colliding with `_10k`). Transitive chains are resolved (cycles ignored; an
+  excluded intermediate is dropped before resolution so upstream aliases stop at
+  it and do not reach downstream targets). Both codepoints (from `.nam`) and
+  eligible ligature sequences for `alias_name` are merged onto the canonical
+  glyph (ineligible alias names still merge `.nam` codepoints unless empty or
   single-byte ASCII) unless `alias_name` is excluded by `exclude_glyphs` or
   `exclude` regexes—note `exclude` regexes test aliases against both raw and
   `10k` <-> `_10k` forms (without cross-matching single-byte ASCII digits
@@ -449,14 +439,13 @@ a **`clone_of` target**:
    `axis.map` values are rejected. Masters off any **surviving** point axis
    (`min == max`, beyond `1e-9`) are filtered out after synthesis and before
    grouping (dropped point axes themselves remain checked by `drop_axes`).
-   Masters and named instances are grouped by their **final** surviving axes via
-   transitive (single-linkage) matching within `1e-9` per axis; within each
-   group, exact matches (`==`) on every dropped axis's default design coordinate
-   are preferred over near matches (`<= 1e-9`), breaking ties by first-seen
-   index. **Every** collapsed master group must contain such a default master,
-   while named instances without a full-default entry keep the first instance in
-   the group. Surviving entries are emitted in ascending order of each chosen
-   entry's original index.
+   Masters and named instances are grouped by their **final** surviving axes'
+   exact design coordinates; within each group, exact matches (`==`) on every
+   dropped axis's default design coordinate are preferred over near matches
+   (`<= 1e-9`), breaking ties by first-seen index. **Every** collapsed master
+   group must contain such a default master, while named instances without a
+   full-default entry keep the first instance in the group. Surviving entries
+   are emitted in ascending order of each chosen entry's original index.
 5. **First-class `clone_of`:** Requires a non-empty, non-whitespace
    `family_name` (trimmed) containing at least one valid PostScript name
    character, validated upfront during manifest loading (so `--list`,
@@ -513,12 +502,12 @@ U+E855 alarm
   after the glyph name are ignored, and incomplete single-token lines are
   rejected.
 - Leading-digit names (e.g. `10k`) are normalized to `_10k` to match Glyphs
-  naming conventions (both on `.nam`/`CodepointMap::insert` and on
-  `CodepointMap::get`/`contains_key` and leading-digit `export_name` lookups,
-  while empty and single-byte ASCII names remain ignored). When both `_10k` and
-  unprefixed `10k` are exported in a target, `_10k` claims the normalized
-  `.nam`, alias, and `removed_aliases` lookup while `10k` skips it and retains
-  its own source Unicode (or stays unencoded).
+  naming conventions (on `.nam`/`CodepointMap::insert` and
+  `CodepointMap::get`/`contains_key`, while empty and single-byte ASCII names
+  remain ignored). Projected glyph names in targets match stored `.nam`, alias,
+  and `removed_aliases` keys by exact name (`_10k`), so unprefixed quoted `10k`
+  retains its own source Unicode (or stays unencoded) and never collides with
+  `_10k`.
 - All single-byte ASCII names (not just `a`..`z`, `0`..`9`) and empty names are
   ignored so ligature input characters keep the source font's native `cmap`
   entries.
@@ -566,9 +555,9 @@ dependencies when built with `default-features = false`:
 - `iconc::cli` (`CliArgs`, `CodepointsLoader`; behind the default `cli`
   feature): Reusable CLI runner for thin environment-specific wrappers, with
   `CliArgs` methods `parse_args`, `run`, and `run_with_codepoints_loader` (when
-  `--jobs` > 0, Rayon's global thread pool is initialized only after upfront
-  validation of manifests, `-o`, `--source`, `--codepoints`, `-t`, and duplicate
-  selected output paths passes).
+  `--jobs` > 0 and `--list` is not set, Rayon's global thread pool is
+  initialized only after checking that manifests are provided and
+  `-o`/`--codepoints` are non-blank).
 - `Error` / `Result`: Typed error enum.
 
 ```rust

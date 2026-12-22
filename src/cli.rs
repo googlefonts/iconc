@@ -3,9 +3,8 @@
 #![forbid(unsafe_code)]
 
 use clap::Parser;
-use iconc::{CompileOptions, Compiler, CurveMode, Error, FileProvider, Result, TargetInfo};
+use iconc::{CompileOptions, Compiler, CurveMode, Error, FileProvider, Result};
 use log::{Level, LevelFilter, Log, Metadata, Record};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -70,9 +69,8 @@ impl CliArgs {
     /// and prints a summary.
     ///
     /// `--list` returns before configuring Rayon. `--jobs 0` is a no-op (leaving Rayon's default
-    /// pool untouched), and `--jobs > 0` defers Rayon global thread pool initialization until
-    /// upfront validation (`output_dir`, `--codepoints`, manifests/`--source`, requested `-t` IDs,
-    /// and duplicate selected output paths) passes.
+    /// pool untouched), and `--jobs > 0` configures the global pool after checking that manifests
+    /// are provided and `-o`/`--codepoints` are non-blank.
     pub fn run(&self, files: &dyn FileProvider) -> ExitCode {
         self.run_with_codepoints_loader(files, None)
     }
@@ -142,15 +140,6 @@ impl CliArgs {
         files: &dyn FileProvider,
         codepoints_loader: Option<&CodepointsLoader>,
     ) -> Result<Vec<PathBuf>> {
-        self.execute_with(files, codepoints_loader, || self.configure_thread_pool())
-    }
-
-    fn execute_with(
-        &self,
-        files: &dyn FileProvider,
-        codepoints_loader: Option<&CodepointsLoader>,
-        configure_pool: impl FnOnce(),
-    ) -> Result<Vec<PathBuf>> {
         if self.manifests.is_empty() {
             return Err(Error::InvalidConfig(
                 "No manifest config files provided".into(),
@@ -164,6 +153,12 @@ impl CliArgs {
                 "Output directory must not be empty".into(),
             ));
         }
+        if self.codepoints.as_deref().is_some_and(is_blank_path) {
+            return Err(Error::InvalidConfig(
+                "--codepoints override path must not be empty".into(),
+            ));
+        }
+        self.configure_thread_pool();
         let opts = CompileOptions {
             targets: self.target.clone(),
             source: self.source.clone(),
@@ -177,46 +172,13 @@ impl CliArgs {
         let compiler = Compiler::new(self.manifests.clone())
             .with_options(opts)
             .with_file_provider(files);
-        let compiler = match codepoints_loader {
-            Some(loader) => compiler.with_codepoints_loader(loader),
-            None => compiler,
-        };
-        // Defer Rayon's once-per-process global pool initialization until cheap upfront
-        // validation (manifest loading, `--source`, `--codepoints`, target IDs, and duplicate
-        // selected output paths) passes.
-        if self.jobs.is_some_and(|n| n > 0)
-            && !self.codepoints.as_deref().is_some_and(is_blank_path)
-        {
-            let listed = compiler.list_targets()?;
-            if self
-                .target
-                .iter()
-                .all(|req| listed.iter().any(|t| t.id == *req))
-            {
-                validate_unique_selected_outputs(&listed, &self.target)?;
-                configure_pool();
-            }
+        match codepoints_loader {
+            Some(loader) => compiler
+                .with_codepoints_loader(loader)
+                .compile_to_dir(output_dir),
+            None => compiler.compile_to_dir(output_dir),
         }
-        compiler.compile_to_dir(output_dir)
     }
-}
-
-fn validate_unique_selected_outputs(listed: &[TargetInfo], targets: &[String]) -> Result<()> {
-    let selected: Option<HashSet<&str>> =
-        (!targets.is_empty()).then(|| targets.iter().map(String::as_str).collect());
-    let mut seen: HashSet<&Path> = HashSet::new();
-    if let Some(dup) = listed
-        .iter()
-        .filter(|t| selected.as_ref().is_none_or(|s| s.contains(t.id.as_str())))
-        .map(|t| t.output.as_path())
-        .find(|&out| !seen.insert(out))
-    {
-        return Err(Error::InvalidConfig(format!(
-            "Duplicate output path '{}' across selected targets",
-            dup.display()
-        )));
-    }
-    Ok(())
 }
 
 fn is_blank_path(path: &Path) -> bool {
@@ -441,150 +403,32 @@ versionMinor = 0;
     }
 
     #[test]
-    fn cli_execute_defers_thread_pool_past_upfront_validation() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let manifest = tmp.path().join("valid.json");
-        std::fs::write(
-            &manifest,
-            r#"{"source":"missing.glyphs","targets":{"a":{"output":"OUT/A.ttf"}}}"#,
-        )
-        .expect("write manifest");
-        let out_dir = tmp.path().join("out");
-
-        let run_case = |args: CliArgs| {
-            let mut configured = false;
-            let err = args
-                .execute_with(&iconc::StdFileProvider, None, || configured = true)
-                .expect_err("expected error");
-            (configured, err.to_string())
-        };
-        let base_args = CliArgs {
-            manifests: vec![manifest],
+    fn cli_execute_rejects_blank_output_and_codepoints_paths() {
+        let base = CliArgs {
+            manifests: vec![PathBuf::from("missing.json")],
             target: vec![],
             list: false,
             source: None,
-            output_dir: Some(out_dir),
+            output_dir: Some(PathBuf::from("out")),
             codepoints: None,
             tt_curves: CurveMode::Fontc,
-            jobs: Some(2),
+            jobs: None,
             parallel_fonts: None,
         };
-
-        let (configured, msg) = run_case(CliArgs {
-            manifests: vec![tmp.path().join("missing.json")],
+        let err = CliArgs {
             output_dir: Some(PathBuf::from("   ")),
-            ..base_args.clone()
-        });
-        assert!(!configured);
-        assert!(
-            msg.contains("Output directory must not be empty"),
-            "got: {msg}"
-        );
+            ..base.clone()
+        }
+        .execute(&iconc::StdFileProvider, None)
+        .unwrap_err();
+        assert!(err.to_string().contains("Output directory"), "got: {err}");
 
-        let (configured, _) = run_case(CliArgs {
-            manifests: vec![tmp.path().join("missing.json")],
-            ..base_args.clone()
-        });
-        assert!(!configured);
-
-        let (configured, msg) = run_case(CliArgs {
+        let err = CliArgs {
             codepoints: Some(PathBuf::from("   ")),
-            ..base_args.clone()
-        });
-        assert!(!configured);
-        assert!(msg.contains("--codepoints"), "got: {msg}");
-
-        let (configured, msg) = run_case(CliArgs {
-            target: vec!["bogus".to_owned()],
-            ..base_args.clone()
-        });
-        assert!(!configured);
-        assert!(msg.contains("bogus"), "got: {msg}");
-
-        let (configured, _) = run_case(CliArgs {
-            target: vec!["a".to_owned()],
-            ..base_args
-        });
-        assert!(
-            configured,
-            "pool should initialize once upfront validation passes"
-        );
-    }
-
-    #[test]
-    fn cli_execute_rejects_duplicate_selected_outputs_before_thread_pool() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let manifest_a = tmp.path().join("a.json");
-        let manifest_b = tmp.path().join("b.json");
-        std::fs::write(
-            &manifest_a,
-            r#"{"source":"missing_a.glyphs","targets":{"a":{"output":"OUT/Shared.ttf"}}}"#,
-        )
-        .expect("write a.json");
-        std::fs::write(
-            &manifest_b,
-            r#"{"source":"missing_b.glyphs","targets":{"b":{"output":"OUT/Shared.ttf"}}}"#,
-        )
-        .expect("write b.json");
-
-        let run_case = |args: CliArgs| {
-            let mut configured = false;
-            let err = args
-                .execute_with(&iconc::StdFileProvider, None, || configured = true)
-                .expect_err("expected error");
-            (configured, err)
-        };
-        let base_args = CliArgs {
-            manifests: vec![manifest_a, manifest_b],
-            target: vec![],
-            list: false,
-            source: None,
-            output_dir: Some(tmp.path().join("out")),
-            codepoints: None,
-            tt_curves: CurveMode::Fontc,
-            jobs: Some(2),
-            parallel_fonts: None,
-        };
-
-        // Implicitly selecting all targets across both manifests collides before pool init.
-        let (configured, err) = run_case(base_args.clone());
-        assert!(!configured);
-        assert!(matches!(err, Error::InvalidConfig(_)), "got: {err}");
-        assert!(
-            err.to_string()
-                .contains("Duplicate output path 'OUT/Shared.ttf' across selected targets"),
-            "got: {err}"
-        );
-
-        // Explicitly selecting both colliding targets also fails before pool init.
-        let (configured, err) = run_case(CliArgs {
-            target: vec!["a".to_owned(), "b".to_owned()],
-            ..base_args.clone()
-        });
-        assert!(!configured);
-        assert!(matches!(err, Error::InvalidConfig(_)), "got: {err}");
-
-        // Unknown target still takes precedence over duplicate selected outputs.
-        let (configured, err) = run_case(CliArgs {
-            target: vec!["a".to_owned(), "b".to_owned(), "bogus".to_owned()],
-            ..base_args.clone()
-        });
-        assert!(!configured);
-        assert!(err.to_string().contains("bogus"), "got: {err}");
-
-        // Selecting a single target twice (`-t a -t a`) is not a duplicate output; the pool
-        // initializes and execution proceeds to loading the source.
-        let (configured, err) = run_case(CliArgs {
-            target: vec!["a".to_owned(), "a".to_owned()],
-            ..base_args
-        });
-        assert!(
-            configured,
-            "duplicate -t flag for the same target should not be treated as a colliding output"
-        );
-        assert!(
-            !err.to_string().contains("Duplicate output path"),
-            "got: {err}"
-        );
+            ..base
+        }
+        .execute(&iconc::StdFileProvider, None)
+        .unwrap_err();
+        assert!(err.to_string().contains("--codepoints"), "got: {err}");
     }
 }

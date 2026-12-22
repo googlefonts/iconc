@@ -312,54 +312,40 @@ pub(crate) fn is_family_derived_name_id(id: NameId) -> bool {
 /// UTF-16BE) inside `NameStringWriter`.
 fn validate_name_record_encodings(name_table: &Name, font_label: &Path) -> Result<()> {
     let max_bytes = usize::from(u16::MAX);
+    let err = |r: &NameRecord, msg: String| {
+        Error::font_table(
+            font_label,
+            format!(
+                "{msg} ({}, platform={}, encoding={}, language={})",
+                r.name_id, r.platform_id, r.encoding_id, r.language_id
+            ),
+        )
+    };
     for record in &name_table.name_record {
+        let s = record.string.as_str();
         let encoded_len = match Encoding::new(record.platform_id, record.encoding_id) {
-            Encoding::Utf16Be => record
-                .string
-                .as_str()
-                .encode_utf16()
-                .count()
-                .saturating_mul(2),
+            Encoding::Utf16Be => s.encode_utf16().count().saturating_mul(2),
             Encoding::MacRoman => {
-                if let Some(ch) = record
-                    .string
-                    .as_str()
-                    .chars()
-                    .find(|&c| MacRomanMapping.encode(c).is_none())
-                {
-                    return Err(Error::font_table(
-                        font_label,
+                if let Some(ch) = s.chars().find(|&c| MacRomanMapping.encode(c).is_none()) {
+                    return Err(err(
+                        record,
                         format!(
-                            "Cannot encode name record {} (platform={}, encoding={}, \
-                             language={}) as MacRoman: unsupported character {ch:?} ({})",
-                            record.name_id,
-                            record.platform_id,
-                            record.encoding_id,
-                            record.language_id,
-                            ch.escape_unicode(),
+                            "Cannot encode name record as MacRoman: unsupported character {ch:?} ({})",
+                            ch.escape_unicode()
                         ),
                     ));
                 }
-                record.string.as_str().chars().count()
+                s.chars().count()
             }
             Encoding::Unknown => {
-                return Err(Error::font_table(
-                    font_label,
-                    format!(
-                        "Unsupported name record encoding for {} (platform={}, encoding={}, \
-                         language={})",
-                        record.name_id, record.platform_id, record.encoding_id, record.language_id,
-                    ),
-                ));
+                return Err(err(record, "Unsupported name record encoding".into()));
             }
         };
         if encoded_len > max_bytes {
-            return Err(Error::font_table(
-                font_label,
+            return Err(err(
+                record,
                 format!(
-                    "Name record {} (platform={}, encoding={}, language={}) encoded length \
-                     {encoded_len} bytes exceeds maximum {max_bytes} bytes",
-                    record.name_id, record.platform_id, record.encoding_id, record.language_id,
+                    "Name record encoded length {encoded_len} bytes exceeds maximum {max_bytes} bytes"
                 ),
             ));
         }

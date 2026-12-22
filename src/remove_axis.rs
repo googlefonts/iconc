@@ -4,7 +4,8 @@ use crate::error::{Error, Result};
 use crate::space::{AxisConfig, FontSpace, axis_default_design_coord};
 use font_types::Tag;
 use fontdrasil::coords::DesignLocation;
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 const DEFAULT_COORD_EPSILON: f64 = 1e-9;
@@ -38,9 +39,9 @@ pub(crate) fn collect_dropped_axis_orphans(
 }
 
 /// Pure in-memory simultaneous axis removal on `space`, collapsing duplicate master and instance
-/// locations by transitive single-linkage grouping on their final surviving axes (within `1e-9`
-/// tolerance per axis) to the dropped axes' combined default (preferring exact matches over near
-/// matches, breaking ties by first-seen index) and stripping rules referencing any dropped axis.
+/// locations by exact final surviving-axis coordinates to the dropped axes' combined default
+/// (preferring exact matches over near matches within `1e-9`, breaking ties by first-seen index)
+/// and stripping rules referencing any dropped axis.
 ///
 /// Surviving entries are emitted in ascending order of each chosen entry's original index. Because
 /// all axes in `axis_tags` are dropped in one pass, results are independent of `axis_tags` order
@@ -123,15 +124,8 @@ fn axis_matches_tag(axis: &AxisConfig, axis_tag: Tag) -> bool {
     Tag::from_str(&axis.tag).ok() == Some(axis_tag)
 }
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum DefaultMatch {
-    None,
-    Near,
-    Exact,
-}
-
-fn classify_default_match(loc: &DesignLocation, dropped_defaults: &[(Tag, f64)]) -> DefaultMatch {
-    let mut all_exact = true;
+fn default_match_rank(loc: &DesignLocation, dropped_defaults: &[(Tag, f64)]) -> u8 {
+    let mut rank = 2; // 0 = none, 1 = near (<= epsilon), 2 = exact
     for &(tag, default_design) in dropped_defaults {
         let Some(coord) = loc.get(tag) else {
             continue;
@@ -139,42 +133,17 @@ fn classify_default_match(loc: &DesignLocation, dropped_defaults: &[(Tag, f64)])
         let val = coord.to_f64();
         if val != default_design {
             if (val - default_design).abs() > DEFAULT_COORD_EPSILON {
-                return DefaultMatch::None;
+                return 0;
             }
-            all_exact = false;
+            rank = 1;
         }
     }
-    if all_exact {
-        DefaultMatch::Exact
-    } else {
-        DefaultMatch::Near
-    }
+    rank
 }
 
-fn find_root(parent: &mut [usize], mut idx: usize) -> usize {
-    while parent[idx] != idx {
-        parent[idx] = parent[parent[idx]];
-        idx = parent[idx];
-    }
-    idx
-}
-
-fn union_roots(parent: &mut [usize], a: usize, b: usize) {
-    let ra = find_root(parent, a);
-    let rb = find_root(parent, b);
-    match ra.cmp(&rb) {
-        std::cmp::Ordering::Less => parent[rb] = ra,
-        std::cmp::Ordering::Greater => parent[ra] = rb,
-        std::cmp::Ordering::Equal => {}
-    }
-}
-
-/// Groups entries by transitive single-linkage connectivity on their final surviving axes (within
-/// `DEFAULT_COORD_EPSILON` per axis) and returns each group's chosen index sorted ascending by
-/// original index. Within each group, prefers exact matches (`==`) on every dropped axis's default
-/// design coordinate over near matches (`<= DEFAULT_COORD_EPSILON`), breaking ties by first-seen
-/// index. When `require_default` is `true`, returns an error if any final group lacks a default
-/// entry.
+/// Groups entries by exact final surviving-axis coordinates and returns each group's chosen index
+/// sorted ascending by original index (preferring exact matches on dropped defaults over near
+/// matches within `DEFAULT_COORD_EPSILON`, breaking ties by first-seen index).
 fn select_dropped_axis_indices<T>(
     items: &[T],
     dropped_defaults: &[(Tag, f64)],
@@ -182,44 +151,30 @@ fn select_dropped_axis_indices<T>(
     require_default: bool,
     loc_ref: impl Fn(&T) -> &DesignLocation,
 ) -> Result<Vec<usize>> {
-    let n = items.len();
-    let mut surviving: Vec<DesignLocation> = Vec::with_capacity(n);
-    let mut matches: Vec<DefaultMatch> = Vec::with_capacity(n);
-    for item in items {
+    let mut seen: HashMap<DesignLocation, usize> = HashMap::with_capacity(items.len());
+    let mut groups: Vec<(usize, u8)> = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
         let loc = loc_ref(item);
-        matches.push(classify_default_match(loc, dropped_defaults));
-        let mut s = loc.clone();
-        s.retain(|tag, _| !dropped_set.contains(tag));
-        surviving.push(s);
-    }
-
-    let mut parent: Vec<usize> = (0..n).collect();
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if locations_approx_equal(&surviving[i], &surviving[j]) {
-                union_roots(&mut parent, i, j);
+        let rank = default_match_rank(loc, dropped_defaults);
+        let mut key = loc.clone();
+        key.retain(|tag, _| !dropped_set.contains(tag));
+        match seen.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(groups.len());
+                groups.push((idx, rank));
             }
+            Entry::Occupied(slot) if rank > groups[*slot.get()].1 => {
+                groups[*slot.get()] = (idx, rank);
+            }
+            Entry::Occupied(_) => {}
         }
     }
-
-    let mut best_by_root: Vec<Option<(usize, DefaultMatch)>> = vec![None; n];
-    for (idx, &rank) in matches.iter().enumerate() {
-        let root = find_root(&mut parent, idx);
-        match best_by_root[root] {
-            Some((_, best_rank)) if rank <= best_rank => {}
-            _ => best_by_root[root] = Some((idx, rank)),
-        }
+    if require_default && groups.iter().any(|&(_, rank)| rank == 0) {
+        return Err(Error::InvalidConfig(format_missing_default_error(
+            dropped_defaults,
+        )));
     }
-
-    let mut chosen: Vec<usize> = Vec::new();
-    for (idx, rank) in best_by_root.into_iter().flatten() {
-        if require_default && rank == DefaultMatch::None {
-            return Err(Error::InvalidConfig(format_missing_default_error(
-                dropped_defaults,
-            )));
-        }
-        chosen.push(idx);
-    }
+    let mut chosen: Vec<usize> = groups.into_iter().map(|(idx, _)| idx).collect();
     chosen.sort_unstable();
     Ok(chosen)
 }
@@ -255,22 +210,6 @@ fn format_missing_default_error(dropped_defaults: &[(Tag, f64)]) -> String {
             "Cannot drop axes [{}]: no master sits at combined default design coordinates",
             desc.join(", ")
         )
-    }
-}
-
-fn locations_approx_equal(a: &DesignLocation, b: &DesignLocation) -> bool {
-    let mut a_iter = a.iter();
-    let mut b_iter = b.iter();
-    loop {
-        match (a_iter.next(), b_iter.next()) {
-            (Some((at, av)), Some((bt, bv))) => {
-                if at != bt || (av.to_f64() - bv.to_f64()).abs() > DEFAULT_COORD_EPSILON {
-                    return false;
-                }
-            }
-            (None, None) => return true,
-            _ => return false,
-        }
     }
 }
 
@@ -569,81 +508,26 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_axes_groups_surviving_coords_with_epsilon() {
+    fn test_remove_axes_prefers_exact_over_near_default() {
         let fill = Tag::new(b"FILL");
         let wght = Tag::new(b"wght");
-
-        let mut within = base_space();
-        within.sources = vec![
-            SourceLocation {
-                pool_idx: 0,
-                style_name: "Regular Filled".into(),
-                location: loc(&[(fill, 1.0), (wght, 400.0 + 1e-10)]),
-            },
-            SourceLocation {
-                pool_idx: 1,
-                style_name: "Regular".into(),
-                location: loc(&[(fill, 5e-10), (wght, 400.0)]),
-            },
-        ];
-        remove_axes_in_memory(&mut within, &[fill]).unwrap();
-        assert_eq!(within.sources.len(), 1);
-        assert_eq!(within.sources[0].pool_idx, 1);
-
-        let mut outside = base_space();
-        outside.sources = vec![
-            SourceLocation {
-                pool_idx: 0,
-                style_name: "Regular".into(),
-                location: loc(&[(fill, 0.0), (wght, 400.0)]),
-            },
-            SourceLocation {
-                pool_idx: 1,
-                style_name: "Regular Filled".into(),
-                location: loc(&[(fill, 1.0), (wght, 400.0 + 1e-8)]),
-            },
-        ];
-        assert!(remove_axes_in_memory(&mut outside, &[fill]).is_err());
-    }
-
-    #[test]
-    fn test_remove_axes_transitive_grouping_and_exact_over_near_default() {
-        let fill = Tag::new(b"FILL");
-        let wght = Tag::new(b"wght");
-
         let make_src = |pool_idx, name: &str, f, w| SourceLocation {
             pool_idx,
             style_name: name.into(),
             location: loc(&[(fill, f), (wght, w)]),
         };
-        let a = || make_src(0, "A", 1.0, 400.0);
-        let b = || make_src(1, "B", 0.0, 400.0 + 0.8e-9);
-        let c = || make_src(2, "C", 1.0, 400.0 + 1.6e-9);
 
-        // `A` and `C` are `1.6e-9` apart, bridged transitively by `B` (`0.8e-9` from each).
-        for perm in [
-            vec![a(), b(), c()],
-            vec![b(), c(), a()],
-            vec![c(), a(), b()],
-        ] {
-            let mut space = base_space();
-            space.sources = perm;
-            remove_axes_in_memory(&mut space, &[fill]).expect("transitive chain must merge");
-            assert_eq!(space.sources.len(), 1);
-            assert_eq!(space.sources[0].pool_idx, 1);
-        }
-
-        // Exact default (`Regular`) beats earlier near default (`Almost`), and ties among equal
-        // ranks keep the first-seen entry; emitted order follows chosen original index.
-        let mut exact_vs_near = base_space();
-        exact_vs_near.sources = vec![
+        // Exact default (`Regular`) beats earlier near default (`Almost`), and emitted order
+        // follows ascending original index.
+        let mut space = base_space();
+        space.sources = vec![
             make_src(0, "Almost", 5e-10, 400.0),
             make_src(1, "Bold", 0.0, 700.0),
             make_src(2, "Regular", 0.0, 400.0),
             make_src(3, "AlmostBold", 2e-10, 700.0),
         ];
-        remove_axes_in_memory(&mut exact_vs_near, &[fill]).unwrap();
-        let pools: Vec<_> = exact_vs_near.sources.iter().map(|s| s.pool_idx).collect();
+        remove_axes_in_memory(&mut space, &[fill]).unwrap();
+        let pools: Vec<_> = space.sources.iter().map(|s| s.pool_idx).collect();
         assert_eq!(pools, vec![1, 2]);
     }
 }

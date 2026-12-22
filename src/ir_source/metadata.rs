@@ -163,36 +163,24 @@ pub(super) fn build_stat_axes(space: &FontSpace, axes: &Axes) -> Vec<StatAxis> {
 }
 
 /// Records global metrics for authored masters (`pool_idx < num_authored`), skipping synthesized
-/// intermediate masters so `template_master` metrics do not skew `MVAR`. At the default location
-/// across `axes`, only `resolved[default_idx]` is recorded (skipping any other authored master
-/// that also sits at exact `0.0` across all variable axes so duplicate snapped near-default
-/// masters cannot overwrite or mix the chosen default master's metrics). `fontbe` automatically
+/// intermediate masters so `template_master` metrics do not skew `MVAR`. `fontbe` automatically
 /// omits `MVAR` when all masters share identical metrics and emits `MVAR` when metrics vary.
 ///
-/// Returns [`Error::NoDefaultMaster`] if `resolved[default_idx]` is not an authored master
-/// sitting at the default location across `axes`, preventing empty-map or missing-default-region
-/// panics downstream.
+/// Returns [`Error::NoDefaultMaster`] if no authored master sits at the default location across
+/// `axes`, preventing empty-map or missing-default-region panics downstream.
 pub(super) fn build_global_metrics(
     source: &Font,
     resolved: &[ResolvedSource<'_>],
     num_authored: usize,
-    default_idx: usize,
     axes: &Axes,
 ) -> Result<GlobalMetrics, Error> {
     let mut builder = GlobalMetricsBuilder::new();
     let mut has_default = false;
-    for (idx, src) in resolved
-        .iter()
-        .enumerate()
-        .filter(|(_, src)| src.pool_idx < num_authored)
-    {
+    for src in resolved.iter().filter(|src| src.pool_idx < num_authored) {
         if axes
             .iter()
             .all(|axis| src.nloc.get(axis.tag).is_none_or(|v| v.to_f64() == 0.0))
         {
-            if idx != default_idx {
-                continue;
-            }
             has_default = true;
         }
         populate_master_global_metrics(&mut builder, &src.nloc, source, src.master, None);

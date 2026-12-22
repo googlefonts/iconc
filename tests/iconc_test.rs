@@ -1431,7 +1431,8 @@ fn test_unprefixed_leading_digit_and_unrepresentable_glyphs_compile_end_to_end()
             &[square_layer("M_REG", 100.0), square_layer("M_BOLD", 80.0)],
         ),
         glyph_entry("home", Some(0xE88A), &icon_layers()),
-        glyph_entry("10k", Some(0xE950), &icon_layers()),
+        glyph_entry("_10k", Some(0xE950), &icon_layers()),
+        glyph_entry("10k", Some(0xE955), &icon_layers()),
         glyph_entry("10k.fill", None, &icon_layers()),
         glyph_entry("-ab", None, &icon_layers()),
         glyph_entry("a+b", None, &icon_layers()),
@@ -1441,7 +1442,12 @@ fn test_unprefixed_leading_digit_and_unrepresentable_glyphs_compile_end_to_end()
         ("o", Some(b'o' as u32)),
         ("m", Some(b'm' as u32)),
         ("e", Some(b'e' as u32)),
+        ("t", Some(b't' as u32)),
+        ("n", Some(b'n' as u32)),
+        ("k", Some(b'k' as u32)),
+        ("underscore", Some(b'_' as u32)),
         ("digit_zero", Some(b'0' as u32)),
+        ("digit_one", Some(b'1' as u32)),
     ] {
         glyph_entries.push(glyph_entry(name, ch, &icon_layers()));
     }
@@ -1512,9 +1518,10 @@ versionMinor = 0;
             .and_then(|gid16| post.glyph_name(gid16))
     };
     assert_eq!(name_for_cp(0xE88A), Some("home"));
-    assert_eq!(name_for_cp(0xE951), Some("10k"));
-    assert_eq!(name_for_cp(0xE952), Some("10k"));
+    assert_eq!(name_for_cp(0xE951), Some("_10k"));
+    assert_eq!(name_for_cp(0xE952), Some("_10k"));
     assert_eq!(name_for_cp(0xE950), None);
+    assert_eq!(name_for_cp(0xE955), Some("10k"));
     assert_eq!(name_for_cp(0xE953), None);
     let gsub_tags: Vec<String> = fref
         .gsub()
@@ -1526,146 +1533,6 @@ versionMinor = 0;
         .map(|r| r.feature_tag().to_string())
         .collect();
     assert!(gsub_tags.iter().any(|t| t == "rlig"), "got {gsub_tags:?}");
-}
-
-#[test]
-fn test_coexisting_prefixed_and_unprefixed_leading_digit_glyphs_no_cmap_conflict() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let src_path = tmp.path().join("sources/Coexist.glyphs");
-    std::fs::create_dir_all(src_path.parent().unwrap()).expect("mkdir sources");
-    let icon_layers = || [square_layer("M_REG", 120.0), square_layer("M_BOLD", 80.0)];
-    let mut glyph_entries = vec![
-        glyph_entry(
-            ".notdef",
-            None,
-            &[square_layer("M_REG", 100.0), square_layer("M_BOLD", 80.0)],
-        ),
-        glyph_entry("home", Some(0xE88A), &icon_layers()),
-        glyph_entry("_10k", Some(0xE950), &icon_layers()),
-        glyph_entry("10k", Some(0xE955), &icon_layers()),
-        glyph_entry("_20k", Some(0xE960), &icon_layers()),
-        glyph_entry("20k", Some(0xE965), &icon_layers()),
-        glyph_entry("_30k", None, &icon_layers()),
-        glyph_entry("30k", None, &icon_layers()),
-    ];
-    for (name, ch) in [
-        ("h", b'h'),
-        ("o", b'o'),
-        ("m", b'm'),
-        ("e", b'e'),
-        ("t", b't'),
-        ("n", b'n'),
-        ("k", b'k'),
-        ("underscore", b'_'),
-        ("digit_zero", b'0'),
-        ("digit_one", b'1'),
-        ("digit_two", b'2'),
-        ("digit_three", b'3'),
-    ] {
-        glyph_entries.push(glyph_entry(name, Some(ch as u32), &icon_layers()));
-    }
-    let plist = format!(
-        r#"{{
-.formatVersion = 3;
-axes = ({{ name = Fill; tag = FILL; }}, {{ name = Weight; tag = wght; }});
-familyName = "Coexist Icons";
-fontMaster = (
-  {{ axesValues = (0, 80); id = "M_REG"; metricValues = ({{ pos = 960; }}, {{ pos = 960; }}, {{ pos = 0; }}, {{ pos = 0; }}, {{ pos = 960; }}); name = Regular; }},
-  {{ axesValues = (0, 126); id = "M_BOLD"; metricValues = ({{ pos = 960; }}, {{ pos = 960; }}, {{ pos = 0; }}, {{ pos = 0; }}, {{ pos = 960; }}); name = Bold; }}
-);
-glyphs = ({glyphs});
-metrics = ({{ type = ascender; }}, {{ type = "cap height"; }}, {{ type = descender; }}, {{ type = "italic angle"; }}, {{ type = "x-height"; }});
-unitsPerEm = 960;
-versionMajor = 1;
-versionMinor = 0;
-}}"#,
-        glyphs = glyph_entries.join(",\n")
-    );
-    std::fs::write(&src_path, plist).expect("write glyphs");
-
-    let cfg_dir = tmp.path().join("configs");
-    std::fs::create_dir_all(&cfg_dir).expect("mkdir configs");
-    std::fs::write(
-        cfg_dir.join("icons.nam"),
-        "0xE88A home\n0xE951 10k\n0xE952 ten_k\n0xE961 20k\n0xE971 30k\n",
-    )
-    .expect("write nam");
-    let manifest_path = cfg_dir.join("coexist.json");
-    std::fs::write(
-        &manifest_path,
-        format!(
-            r#"{{
-  "source": "../sources/Coexist.glyphs",
-  "codepoints": "icons.nam",
-  "axes": {axes},
-  "ligatures": {{
-    "aliases": {{
-      "ten_k": "10k",
-      "20k": "home"
-    }}
-  }},
-  "targets": {{
-    "full": {{ "output": "OUT/Full.ttf" }},
-    "nofill": {{ "output": "OUT/NoFill.ttf", "drop_axes": ["FILL"] }},
-    "only_unprefixed": {{ "output": "OUT/OnlyUnprefixed.ttf", "exclude": ["^_10k$"] }}
-  }}
-}}"#,
-            axes = fill_wght_axes_json()
-        ),
-    )
-    .expect("write manifest");
-
-    let built = Compiler::new([manifest_path])
-        .with_options(CompileOptions {
-            curve_mode: CurveMode::Fontc,
-            ..CompileOptions::default()
-        })
-        .compile()
-        .expect("coexisting _10k and 10k must compile without CmapConflict");
-    assert_eq!(built.len(), 3);
-
-    for path in ["OUT/Full.ttf", "OUT/NoFill.ttf"] {
-        let font = built
-            .iter()
-            .find(|f| f.output_path == Path::new(path))
-            .expect("target font");
-        let fref = FontRef::new(&font.bytes).expect("parse ttf");
-        let cmap = fref.cmap().expect("cmap");
-        let post = fref.post().expect("post");
-        let name_for_cp = |cp: u32| {
-            cmap.map_codepoint(cp)
-                .and_then(|gid| GlyphId16::try_from(gid).ok())
-                .and_then(|gid16| post.glyph_name(gid16))
-        };
-        assert_eq!(name_for_cp(0xE951), Some("_10k"), "{path}");
-        assert_eq!(name_for_cp(0xE952), Some("_10k"), "{path}");
-        assert_eq!(name_for_cp(0xE950), None, "{path}");
-        assert_eq!(name_for_cp(0xE955), Some("10k"), "{path}");
-        // `20k -> home` removes `_20k` without wiping coexisting `20k`'s own source unicode.
-        assert_eq!(name_for_cp(0xE88A), Some("home"), "{path}");
-        assert_eq!(name_for_cp(0xE961), Some("home"), "{path}");
-        assert_eq!(name_for_cp(0xE960), None, "{path}");
-        assert_eq!(name_for_cp(0xE965), Some("20k"), "{path}");
-        // Unencoded `30k` stays unencoded while `_30k` receives `0xE971`.
-        assert_eq!(name_for_cp(0xE971), Some("_30k"), "{path}");
-    }
-
-    // When `_10k` is excluded via raw regex, `10k` receives the normalized `.nam`/alias codepoints.
-    let only = built
-        .iter()
-        .find(|f| f.output_path == Path::new("OUT/OnlyUnprefixed.ttf"))
-        .expect("only_unprefixed font");
-    let only_ref = FontRef::new(&only.bytes).expect("parse ttf");
-    let cmap = only_ref.cmap().expect("cmap");
-    let post = only_ref.post().expect("post");
-    let name_for_cp = |cp: u32| {
-        cmap.map_codepoint(cp)
-            .and_then(|gid| GlyphId16::try_from(gid).ok())
-            .and_then(|gid16| post.glyph_name(gid16))
-    };
-    assert_eq!(name_for_cp(0xE951), Some("10k"));
-    assert_eq!(name_for_cp(0xE952), Some("10k"));
-    assert_eq!(name_for_cp(0xE955), None);
 }
 
 #[test]

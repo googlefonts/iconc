@@ -130,27 +130,17 @@ pub(super) fn convert_contour_group(
 
 fn validate_segments(glyph_name: &str, segs: &[Vec<Segment>]) -> Result<()> {
     for seg in segs.iter().flatten() {
-        match seg.kind {
-            BaseNodeKind::Line if !seg.offs.is_empty() => {
-                return Err(Error::Parse(format!(
-                    "invalid path in '{glyph_name}': line segment has {} off-curve point(s)",
-                    seg.offs.len()
-                )));
+        let reason = match (seg.kind, seg.offs.len()) {
+            (BaseNodeKind::Line, n @ 1..) => format!("line segment has {n} off-curve point(s)"),
+            (BaseNodeKind::Curve, n @ 3..) => {
+                format!("curve segment has {n} off-curve points (expected at most 2)")
             }
-            BaseNodeKind::Curve if seg.offs.len() > 2 => {
-                return Err(Error::Parse(format!(
-                    "invalid path in '{glyph_name}': curve segment has {} off-curve points \
-                     (expected at most 2)",
-                    seg.offs.len()
-                )));
-            }
-            BaseNodeKind::OffCurve => {
-                return Err(Error::Parse(format!(
-                    "invalid path in '{glyph_name}': unexpected off-curve segment endpoint"
-                )));
-            }
-            _ => {}
-        }
+            (BaseNodeKind::OffCurve, _) => "unexpected off-curve segment endpoint".into(),
+            _ => continue,
+        };
+        return Err(Error::Parse(format!(
+            "invalid path in '{glyph_name}': {reason}"
+        )));
     }
     Ok(())
 }

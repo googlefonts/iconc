@@ -59,6 +59,11 @@ impl CodepointMap {
         normalize_codepoint_key(name).is_some_and(|key| self.0.contains_key(key.as_ref()))
     }
 
+    /// Looks up `name` without normalizing leading digits (used for exact projected glyph names).
+    pub(crate) fn get_raw(&self, name: &str) -> Option<&[u32]> {
+        self.0.get(name).map(Vec::as_slice)
+    }
+
     /// Validates `cp` as a Unicode scalar value (rejecting surrogates and values above
     /// `U+10FFFF`), skips single-character ASCII glyph names, normalizes leading digits (`10k` ->
     /// `_10k`), and inserts `cp` in sorted, deduplicated order.

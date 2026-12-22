@@ -383,35 +383,11 @@ pub(crate) fn axis_default_design_coord(axis: &AxisConfig) -> Result<f64> {
 /// Validates that every referenced axis tag exists in `axes` before returning `Ok(None)`.
 pub(crate) fn clamp_conditions_to_axes(
     conditions: &[AxisCondition],
-    axes: &[AxisConfig],
+    axes: &Axes,
 ) -> Result<Option<Vec<AxisCondition>>> {
-    let by_tag: HashMap<Tag, &AxisConfig> = axes
-        .iter()
-        .map(|axis| Ok((parse_tag(&axis.tag)?, axis)))
-        .collect::<Result<_>>()?;
-    let matched: Vec<(&AxisConfig, AxisCondition)> = conditions
-        .iter()
-        .map(|&cond| {
-            let axis = by_tag.get(&cond.0).copied().ok_or_else(|| {
-                Error::InvalidConfig(format!(
-                    "Rule condition references unknown axis '{}'",
-                    cond.0
-                ))
-            })?;
-            Ok((axis, cond))
-        })
-        .collect::<Result<_>>()?;
-    let mut clamped = Vec::with_capacity(matched.len());
-    let mut empty = false;
-    for (axis, (tag, min, max)) in matched {
-        let ir_axis = validated_ir_axis(axis)?;
-        match clamp_condition(tag, min, max, axis_design_range(&ir_axis)) {
-            Some(cond) if !empty => clamped.push(cond),
-            Some(_) => {}
-            None => empty = true,
-        }
-    }
-    Ok((!empty).then_some(clamped))
+    clamp_conditions(conditions, axes).map_err(|tag| {
+        Error::InvalidConfig(format!("Rule condition references unknown axis '{tag}'"))
+    })
 }
 
 /// Drops masters in `space.sources` whose coordinate on any surviving point axis (`min == max`,
@@ -606,48 +582,43 @@ pub(crate) fn axis_design_range(axis: &IrAxis) -> (f64, f64) {
     (d0.min(d1), d0.max(d1))
 }
 
-fn clamp_condition(
-    tag: Tag,
-    min: Option<f64>,
-    max: Option<f64>,
-    (axis_lo, axis_hi): (f64, f64),
-) -> Option<AxisCondition> {
-    let effective_lo = min.unwrap_or(axis_lo).max(axis_lo);
-    let effective_hi = max.unwrap_or(axis_hi).min(axis_hi);
-    if effective_lo > effective_hi {
-        return None;
+fn clamp_conditions(
+    conditions: &[AxisCondition],
+    axes: &Axes,
+) -> std::result::Result<Option<Vec<AxisCondition>>, Tag> {
+    let mut out = Vec::with_capacity(conditions.len());
+    let mut empty = false;
+    for &(tag, min, max) in conditions {
+        let (lo, hi) = axis_design_range(axes.get(&tag).ok_or(tag)?);
+        if min.unwrap_or(lo).max(lo) > max.unwrap_or(hi).min(hi) {
+            empty = true;
+        } else if !empty {
+            out.push((
+                tag,
+                min.map(|v| v.clamp(lo, hi)),
+                max.map(|v| v.clamp(lo, hi)),
+            ));
+        }
     }
-    Some((
-        tag,
-        min.map(|v| v.clamp(axis_lo, axis_hi)),
-        max.map(|v| v.clamp(axis_lo, axis_hi)),
-    ))
+    Ok((!empty).then_some(out))
 }
 
 fn build_condition_set(
     conditions: &[AxisCondition],
     axes: &Axes,
 ) -> std::result::Result<Option<ConditionSet>, IrError> {
-    let mut out = Vec::with_capacity(conditions.len());
-    let mut empty = false;
-    for &(tag, min, max) in conditions {
-        let axis = axes
-            .get(&tag)
-            .ok_or_else(|| IrError::UnknownEntry("axis", tag.to_string()))?;
-        match clamp_condition(tag, min, max, axis_design_range(axis)) {
-            Some((axis, lo, hi)) if !empty => out.push(Condition {
+    let clamped = clamp_conditions(conditions, axes)
+        .map_err(|tag| IrError::UnknownEntry("axis", tag.to_string()))?;
+    Ok(clamped.map(|items| {
+        items
+            .into_iter()
+            .map(|(axis, min, max)| Condition {
                 axis,
-                min: lo.map(DesignCoord::new),
-                max: hi.map(DesignCoord::new),
-            }),
-            Some(_) => {}
-            None => empty = true,
-        }
-    }
-    if empty {
-        return Ok(None);
-    }
-    Ok(Some(out.into_iter().collect()))
+                min: min.map(DesignCoord::new),
+                max: max.map(DesignCoord::new),
+            })
+            .collect()
+    }))
 }
 
 fn parse_tag_coords(raw: &IndexMap<String, f64>) -> Result<DesignLocation> {
@@ -1351,7 +1322,7 @@ unitsPerEm = 1000;
         let rond = Tag::new(b"ROND");
         let short = Tag::new(b"ab  ");
         let grad = Tag::new(b"GRAD");
-        let axes = vec![
+        let axes = to_ir_axes(&[
             sample_axis(
                 "FILL",
                 "Fill",
@@ -1370,7 +1341,8 @@ unitsPerEm = 1000;
             ),
             sample_axis("ROND", "Roundness", 0.0, 0.0, 0.0, vec![[0.0, 50.0]]),
             sample_axis("ab", "Short", 0.0, 0.0, 10.0, vec![]),
-        ];
+        ])
+        .unwrap();
 
         // In-range, partial clamp, open-ended `None`, touching boundary, reversed, point, padded.
         assert_eq!(

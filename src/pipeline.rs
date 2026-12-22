@@ -1,8 +1,6 @@
 //! Pure in-memory multi-target variable icon font compiler pipeline.
 
-use crate::compiler::{
-    BuiltFont, collect_prefixed_digit_exports, merge_target_aliases, resolve_target_codepoints,
-};
+use crate::compiler::{BuiltFont, merge_target_aliases, resolve_target_codepoints};
 use crate::error::{Error, Result};
 use crate::features::{
     AutoVariationRule, LigatureConfig, generate_ligatures_fea, generate_variation_rules,
@@ -14,7 +12,7 @@ use crate::nam::CodepointMap;
 use crate::postprocess::finalize_font_and_clones;
 use crate::remove_axis::{collect_dropped_axis_orphans, remove_axes_in_memory};
 use crate::space::{
-    AxisConfig, FontSpace, SpaceRule, clamp_conditions_to_axes, filter_off_point_axis_masters,
+    FontSpace, SpaceRule, clamp_conditions_to_axes, filter_off_point_axis_masters,
     parse_conditions, parse_tag, populate_space_from_source, to_ir_axes, validate_rule_axes,
     validate_surviving_rule_axes,
 };
@@ -25,6 +23,7 @@ use crate::synth::{
 use crate::tt_convert::{CurveHandling, CurveMode, convert_glyph_masters};
 use font_types::Tag;
 use fontdrasil::coords::DesignLocation;
+use fontdrasil::types::Axes;
 use fontir::ir::GlyphInstance;
 use glyphs_reader::Font;
 use rayon::prelude::*;
@@ -354,12 +353,6 @@ fn prepare_target_job(target: FontTargetSpec, ctx: &TargetPrepContext<'_>) -> Re
                         .map(|g| g.glyph_name.as_str()),
                 );
                 if !removed.is_empty() {
-                    let prefixed_exports = collect_prefixed_digit_exports(
-                        glyphs
-                            .iter()
-                            .filter(|g| g.export)
-                            .map(|g| g.glyph_name.as_str()),
-                    );
                     for spec in glyphs.iter_mut().filter(|g| g.export) {
                         let source_name = ctx.source.glyph_order[spec.orig_glyph_idx].as_str();
                         spec.codepoints = resolve_target_codepoints(
@@ -369,7 +362,6 @@ fn prepare_target_job(target: FontTargetSpec, ctx: &TargetPrepContext<'_>) -> Re
                             Some(base),
                             Some(&merged),
                             Some(&removed),
-                            |prefixed| prefixed_exports.contains(prefixed),
                         );
                     }
                 }
@@ -416,6 +408,12 @@ fn resolve_target_rules(
     glyphs: &[InMemoryGlyphSpec],
     drop_axes: &[Tag],
 ) -> Result<()> {
+    if target_space.rules.is_empty() && auto_rules.is_empty() {
+        return Ok(());
+    }
+    let ir_axes =
+        to_ir_axes(&target_space.axes).map_err(|e| Error::InvalidConfig(e.to_string()))?;
+
     if !target_space.rules.is_empty() {
         let exported: HashSet<&str> = glyphs
             .iter()
@@ -430,7 +428,7 @@ fn resolve_target_rules(
         target_space
             .rules
             .retain(|rule| !rule.substitutions.is_empty());
-        clamp_space_rules(&mut target_space.rules, &target_space.axes)?;
+        clamp_space_rules(&mut target_space.rules, &ir_axes)?;
     }
 
     if !auto_rules.is_empty() {
@@ -438,7 +436,7 @@ fn resolve_target_rules(
         let mut dropped_auto = Vec::new();
         for rule in auto_rules {
             let parsed = parse_conditions(&rule.conditions)?;
-            let Some(clamped) = clamp_conditions_to_axes(&parsed, &target_space.axes)? else {
+            let Some(clamped) = clamp_conditions_to_axes(&parsed, &ir_axes)? else {
                 continue;
             };
             if !drop_axes.is_empty() && clamped.iter().any(|(tag, _, _)| drop_axes.contains(tag)) {
@@ -476,7 +474,7 @@ fn resolve_target_rules(
                 &active_manual_bases,
             )?);
         }
-        clamp_space_rules(&mut combined, &target_space.axes)?;
+        clamp_space_rules(&mut combined, &ir_axes)?;
         combined.extend(std::mem::take(&mut target_space.rules));
         target_space.rules = combined;
     }
@@ -484,7 +482,7 @@ fn resolve_target_rules(
     Ok(())
 }
 
-fn clamp_space_rules(rules: &mut Vec<SpaceRule>, axes: &[AxisConfig]) -> Result<()> {
+fn clamp_space_rules(rules: &mut Vec<SpaceRule>, axes: &Axes) -> Result<()> {
     let mut kept = Vec::with_capacity(rules.len());
     for mut rule in std::mem::take(rules) {
         if let Some(conditions) = clamp_conditions_to_axes(&rule.conditions, axes)? {
@@ -655,6 +653,7 @@ fn log_step(t_total: &Instant, tag: &str, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::space::AxisConfig;
 
     #[test]
     fn test_resolve_drop_axes_rejects_whitespace_and_duplicates() {
