@@ -1,14 +1,13 @@
 //! In-memory axis pinning/removal and orphan-glyph detection for [`FontSpace`].
 
 use crate::error::{Error, Result};
-use crate::space::{AxisConfig, FontSpace, axis_default_design_coord};
+use crate::space::{FontSpace, axis_default_design_coord};
+use crate::synth::LOCATION_EPSILON;
 use font_types::Tag;
 use fontdrasil::coords::DesignLocation;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
-
-const DEFAULT_COORD_EPSILON: f64 = 1e-9;
 
 /// Collects glyph names that become unreachable orphans when `drop_axes` are removed from `space`.
 /// Must be called BEFORE [`remove_axes_in_memory`].
@@ -40,8 +39,9 @@ pub(crate) fn collect_dropped_axis_orphans(
 
 /// Pure in-memory simultaneous axis removal on `space`, collapsing duplicate master and instance
 /// locations by exact final surviving-axis coordinates to the dropped axes' combined default
-/// (preferring exact matches over near matches within `1e-9`, breaking ties by first-seen index)
-/// and stripping rules referencing any dropped axis.
+/// (preferring exact matches over near matches within `1e-9`, treating omitted dropped-axis tags as
+/// exact defaults, and breaking ties by first-seen index) and stripping rules referencing any
+/// dropped axis.
 ///
 /// Surviving entries are emitted in ascending order of each chosen entry's original index. Because
 /// all axes in `axis_tags` are dropped in one pass, results are independent of `axis_tags` order
@@ -68,7 +68,7 @@ pub(crate) fn remove_axes_in_memory(space: &mut FontSpace, axis_tags: &[Tag]) ->
             .axes
             .iter()
             .enumerate()
-            .find(|(_, axis)| axis_matches_tag(axis, axis_tag))
+            .find(|(_, axis)| Tag::from_str(&axis.tag).ok() == Some(axis_tag))
             .ok_or_else(|| {
                 Error::InvalidConfig(format!(
                     "Cannot drop unknown axis '{axis_tag}': not present in font axes"
@@ -120,10 +120,6 @@ pub(crate) fn remove_axes_in_memory(space: &mut FontSpace, axis_tags: &[Tag]) ->
     Ok(())
 }
 
-fn axis_matches_tag(axis: &AxisConfig, axis_tag: Tag) -> bool {
-    Tag::from_str(&axis.tag).ok() == Some(axis_tag)
-}
-
 fn default_match_rank(loc: &DesignLocation, dropped_defaults: &[(Tag, f64)]) -> u8 {
     let mut rank = 2; // 0 = none, 1 = near (<= epsilon), 2 = exact
     for &(tag, default_design) in dropped_defaults {
@@ -132,10 +128,11 @@ fn default_match_rank(loc: &DesignLocation, dropped_defaults: &[(Tag, f64)]) -> 
         };
         let val = coord.to_f64();
         if val != default_design {
-            if (val - default_design).abs() > DEFAULT_COORD_EPSILON {
+            if (val - default_design).abs() <= LOCATION_EPSILON {
+                rank = 1;
+            } else {
                 return 0;
             }
-            rank = 1;
         }
     }
     rank
@@ -143,7 +140,7 @@ fn default_match_rank(loc: &DesignLocation, dropped_defaults: &[(Tag, f64)]) -> 
 
 /// Groups entries by exact final surviving-axis coordinates and returns each group's chosen index
 /// sorted ascending by original index (preferring exact matches on dropped defaults over near
-/// matches within `DEFAULT_COORD_EPSILON`, breaking ties by first-seen index).
+/// matches within [`LOCATION_EPSILON`], breaking ties by first-seen index).
 fn select_dropped_axis_indices<T>(
     items: &[T],
     dropped_defaults: &[(Tag, f64)],
@@ -216,7 +213,7 @@ fn format_missing_default_error(dropped_defaults: &[(Tag, f64)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::space::{InstanceLocation, SourceLocation, SpaceRule};
+    use crate::space::{AxisConfig, InstanceLocation, SourceLocation, SpaceRule};
     use fontdrasil::coords::DesignCoord;
     use fontdrasil::types::GlyphName;
 

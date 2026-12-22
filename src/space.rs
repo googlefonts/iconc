@@ -1,7 +1,6 @@
 //! Tag-keyed variable axis space model and `fontdrasil`/`fontir` conversion helpers.
 
 use crate::error::{Error, Result};
-use crate::synth::LOCATION_EPSILON;
 use font_types::{Fixed, Tag};
 use fontdrasil::coords::{CoordConverter, DesignCoord, DesignLocation, UserCoord};
 use fontdrasil::types::{Axes, Axis as IrAxis, GlyphName};
@@ -145,6 +144,11 @@ pub(crate) fn parse_conditions(
                     "Rule condition for axis '{tag_str}' must specify min or max"
                 )));
             }
+            if min.is_some_and(|v| !v.is_finite()) || max.is_some_and(|v| !v.is_finite()) {
+                return Err(Error::InvalidConfig(format!(
+                    "Rule condition for axis '{tag_str}' bounds must be finite numbers"
+                )));
+            }
             if let (Some(lo), Some(hi)) = (min, max)
                 && lo > hi
             {
@@ -202,7 +206,7 @@ pub(crate) fn validate_surviving_rule_axes(rules: &[SpaceRule], axes: &[AxisConf
 /// [`Fixed`] bounds), finiteness, optional `STAT` labels (non-empty names, `linked != value`),
 /// and optional piecewise `map` bounds (`min <= u <= max`), required endpoints, duplicate-key
 /// consistency, monotonicity, and non-flat endpoint separation from `default`.
-pub(crate) fn validate_axis_config(axis: &AxisConfig) -> Result<()> {
+fn validate_axis_config(axis: &AxisConfig) -> Result<()> {
     parse_tag(&axis.tag)?;
     if axis.name.trim().is_empty() {
         return Err(Error::InvalidConfig(format!(
@@ -239,6 +243,12 @@ pub(crate) fn validate_axis_config(axis: &AxisConfig) -> Result<()> {
             return Err(Error::InvalidConfig(format!(
                 "Axis '{}' STAT label name must not be empty",
                 axis.tag
+            )));
+        }
+        if !label.value.is_finite() || label.linked.is_some_and(|v| !v.is_finite()) {
+            return Err(Error::InvalidConfig(format!(
+                "Axis '{}' STAT label '{}' values must be finite numbers",
+                axis.tag, label.name
             )));
         }
         if let Some(linked) = label.linked
@@ -294,6 +304,12 @@ pub(crate) fn validate_axis_config(axis: &AxisConfig) -> Result<()> {
     if !non_decreasing && !non_increasing {
         return Err(Error::InvalidConfig(format!(
             "Axis '{}' map design coordinates must be monotonic",
+            axis.tag
+        )));
+    }
+    if pairs.windows(2).any(|w| !(w[1].1 - w[0].1).is_finite()) {
+        return Err(Error::InvalidConfig(format!(
+            "Axis '{}' map design coordinate span overflows f64",
             axis.tag
         )));
     }
@@ -373,7 +389,9 @@ pub(crate) fn to_ir_axes(axes: &[AxisConfig]) -> std::result::Result<Axes, IrErr
 
 /// Maps `axis.default` from user space to design space via [`to_ir_axis`].
 pub(crate) fn axis_default_design_coord(axis: &AxisConfig) -> Result<f64> {
-    let ir_axis = validated_ir_axis(axis)?;
+    validate_axis_config(axis)?;
+    let ir_axis = to_ir_axis(axis)
+        .map_err(|e| Error::InvalidConfig(format!("invalid axis '{}': {e}", axis.tag)))?;
     Ok(ir_axis.default.to_design(&ir_axis.converter).to_f64())
 }
 
@@ -391,8 +409,8 @@ pub(crate) fn clamp_conditions_to_axes(
 }
 
 /// Drops masters in `space.sources` whose coordinate on any surviving point axis (`min == max`,
-/// excluding tags listed in `excluded_axes`) differs from that axis's default design coordinate
-/// by more than [`LOCATION_EPSILON`].
+/// excluding tags listed in `excluded_axes`) differs from that axis's exact default design
+/// coordinate.
 ///
 /// Leaves `space.sources` unchanged when no surviving point axis exists or if validation fails.
 pub(crate) fn filter_off_point_axis_masters(
@@ -419,14 +437,12 @@ pub(crate) fn filter_off_point_axis_masters(
     Ok(())
 }
 
-/// Returns `true` when `location` lies within [`LOCATION_EPSILON`] of every `(tag, target)`
-/// point axis's default design coordinate (treating an omitted tag as on-axis).
+/// Returns `true` when `location` matches every `(tag, target)` point axis's exact default design
+/// coordinate (treating an omitted tag as on-axis).
 pub(crate) fn is_on_point_axes(location: &DesignLocation, point_axes: &[(Tag, f64)]) -> bool {
-    point_axes.iter().all(|&(tag, target)| {
-        location
-            .get(tag)
-            .is_none_or(|val| (val.to_f64() - target).abs() <= LOCATION_EPSILON)
-    })
+    point_axes
+        .iter()
+        .all(|&(tag, target)| location.get(tag).is_none_or(|val| val.to_f64() == target))
 }
 
 /// Converts [`SpaceRule`]s into `fontir::ir::VariableFeature` (`rclt`), clamping explicit
@@ -523,11 +539,6 @@ pub(crate) fn populate_space_from_source(
         .collect();
 
     Ok(master_order)
-}
-
-fn validated_ir_axis(axis: &AxisConfig) -> Result<IrAxis> {
-    validate_axis_config(axis)?;
-    to_ir_axis(axis).map_err(|e| Error::InvalidConfig(format!("invalid axis '{}': {e}", axis.tag)))
 }
 
 fn to_ir_axis(axis: &AxisConfig) -> std::result::Result<IrAxis, IrError> {
@@ -1516,7 +1527,7 @@ unitsPerEm = 1000;
         filter_off_point_axis_masters(&mut ranged, &[]).unwrap();
         assert_eq!(ranged.sources.len(), 5);
 
-        // Surviving point axis filters out masters beyond LOCATION_EPSILON.
+        // Surviving point axis filters out masters off the exact default design coordinate.
         let mut pinned = FontSpace {
             axes: vec![
                 sample_axis("FILL", "Fill", 0.0, 0.0, 0.0, vec![]),
@@ -1529,14 +1540,14 @@ unitsPerEm = 1000;
         filter_off_point_axis_masters(&mut pinned, &[fill]).unwrap();
         assert_eq!(pinned.sources.len(), 5);
 
-        // Excluding a different axis still filters off-point-axis masters.
+        // Excluding a different axis still filters off-point-axis masters (including `Near`).
         filter_off_point_axis_masters(&mut pinned, &[wght]).unwrap();
         let kept: Vec<&str> = pinned
             .sources
             .iter()
             .map(|s| s.style_name.as_str())
             .collect();
-        assert_eq!(kept, vec!["On", "Near", "Omitted"]);
+        assert_eq!(kept, vec!["On", "Omitted"]);
 
         // Mapped point axis filters against its mapped default design coordinate (100).
         let mut mapped = FontSpace {

@@ -25,12 +25,6 @@ pub(crate) struct ProjectedGlyph<'a> {
     pub source_name: &'a str,
 }
 
-impl AsRef<str> for ProjectedGlyph<'_> {
-    fn as_ref(&self) -> &str {
-        self.export_name.as_ref()
-    }
-}
-
 /// Merges a target's glyph-projection rules with its referenced preset without cloning strings
 /// (target `rename` rules take priority over preset `rename` fallbacks; exclusions append after
 /// preset exclusions).

@@ -95,29 +95,44 @@ impl FileProvider for StdFileProvider {
 
 /// Bridges [`FileProvider`] to [`glyphs_reader::FileReader`], reading `.glyphspackage` glyph
 /// files in parallel via Rayon.
-struct FileProviderReader<'a>(&'a dyn FileProvider);
+struct FileProviderReader<'a> {
+    files: &'a dyn FileProvider,
+    root: &'a Path,
+}
+
+impl FileProviderReader<'_> {
+    fn tag_err(&self, path: &Path, err: io::Error) -> io::Error {
+        if path == self.root {
+            err
+        } else {
+            io::Error::new(err.kind(), format!("{}: {err}", path.display()))
+        }
+    }
+}
 
 impl FileReader for FileProviderReader<'_> {
     fn is_dir(&self, path: &Path) -> bool {
-        self.0.is_dir(path)
+        self.files.is_dir(path)
     }
 
     fn exists(&self, path: &Path) -> bool {
-        self.0.is_file(path) || self.0.is_dir(path)
+        self.files.is_file(path) || self.files.is_dir(path)
     }
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
-        self.0.read_to_string(path)
+        self.files
+            .read_to_string(path)
+            .map_err(|e| self.tag_err(path, e))
     }
 
     fn read_dir(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
-        self.0.list_dir(dir)
+        self.files.list_dir(dir).map_err(|e| self.tag_err(dir, e))
     }
 
     fn read_files(&self, paths: &[PathBuf]) -> io::Result<Vec<(PathBuf, String)>> {
         paths
             .par_iter()
-            .map(|p| Ok((p.clone(), self.0.read_to_string(p)?)))
+            .map(|p| Ok((p.clone(), self.read_to_string(p)?)))
             .collect()
     }
 }
@@ -135,7 +150,7 @@ pub(crate) fn load_glyphs_font_with(path: &Path, files: &dyn FileProvider) -> Re
             )));
         }
     }
-    Font::load_with_reader(path, &FileProviderReader(files)).map_err(|e| match e {
+    Font::load_with_reader(path, &FileProviderReader { files, root: path }).map_err(|e| match e {
         glyphs_reader::error::Error::IoError(io_err) => Error::io(path, io_err),
         other => Error::Parse(format!(
             "Failed to parse Glyphs source {}: {other}",

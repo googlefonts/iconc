@@ -161,6 +161,12 @@ impl SourceConfig {
 
         let mut seen_outputs: HashSet<&Path> = HashSet::with_capacity(self.targets.len());
         for (id, target) in &self.targets {
+            if id.trim().is_empty() {
+                return Err(Error::InvalidConfig(format!(
+                    "Manifest {} defines an empty target ID",
+                    path.display()
+                )));
+            }
             let rel_out = validate_relative_output_path(&target.output)?;
             if !seen_outputs.insert(rel_out) {
                 return Err(Error::InvalidConfig(format!(
@@ -182,6 +188,11 @@ impl SourceConfig {
                     path.display()
                 )));
             };
+            if base_id == id {
+                return Err(Error::InvalidConfig(format!(
+                    "Target '{id}' cannot clone_of itself"
+                )));
+            }
             if base.clone_of.is_some() {
                 return Err(Error::InvalidConfig(format!(
                     "Target '{id}' cannot clone_of '{base_id}', which is itself a clone"

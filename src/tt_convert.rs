@@ -211,7 +211,8 @@ fn convert_contours(
     Ok(contours_out)
 }
 
-/// `mode == None`: the glyph is already TrueType, so only the structural preflight applies.
+/// `mode == None`: the glyph has no cubic curves (already TrueType or lines only), so only the
+/// structural preflight applies.
 fn convert_contour_group(
     glyph_name: &str,
     group: &[MasterContour<'_>],

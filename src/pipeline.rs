@@ -549,6 +549,15 @@ where
                 let worker_tx = tx.clone();
                 let (queue_ref, cancelled_ref) = (&queue, &cancelled);
                 scope.spawn(move || {
+                    struct CancelOnPanic<'a>(&'a AtomicBool);
+                    impl Drop for CancelOnPanic<'_> {
+                        fn drop(&mut self) {
+                            if std::thread::panicking() {
+                                self.0.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    let _cancel_guard = CancelOnPanic(cancelled_ref);
                     while !cancelled_ref.load(Ordering::Acquire) {
                         let Some(job) = queue_ref.lock().ok().and_then(|mut g| g.next()) else {
                             break;
@@ -583,8 +592,7 @@ where
         });
         let first_panic = workers
             .into_iter()
-            .filter_map(|handle| handle.join().err())
-            .next();
+            .fold(None, |acc, handle| acc.or_else(|| handle.join().err()));
 
         stream_result?;
         if let Some(payload) = first_panic {

@@ -212,7 +212,7 @@ pub(crate) fn normalize_codepoint_key(raw: &str) -> Option<Cow<'_, str>> {
 /// Strips a single leading `_` when followed by an ASCII digit (e.g. `_10k` -> `Some("10k")`),
 /// the inverse of [`normalize_glyph_name`].
 #[must_use]
-pub(crate) fn strip_leading_digit_underscore(name: &str) -> Option<&str> {
+fn strip_leading_digit_underscore(name: &str) -> Option<&str> {
     name.strip_prefix('_')
         .filter(|s| s.as_bytes().first().is_some_and(u8::is_ascii_digit))
 }
@@ -243,9 +243,10 @@ pub(crate) fn is_alias_excluded(
 }
 
 /// Returns `true` for empty and single-byte ASCII glyph names, which are excluded from
-/// [`CodepointMap`] entries and leading-digit alias target matching.
+/// [`CodepointMap`] entries, single-byte ASCII alias target merging, and leading-digit alias
+/// exclusion cross-matching.
 #[must_use]
-pub(crate) fn is_ignored_glyph_name(raw_name: &str) -> bool {
+fn is_ignored_glyph_name(raw_name: &str) -> bool {
     raw_name.is_empty() || (raw_name.len() == 1 && raw_name.is_ascii())
 }
 

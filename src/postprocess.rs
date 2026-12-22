@@ -14,7 +14,7 @@ use write_fonts::tables::name::{Name, NameRecord};
 
 /// Non-hinting TrueType `prep` bytecode (`PUSHW_1 511, SCANCTRL, PUSHB_1 4, SCANTYPE`).
 /// Matches `gftools.fix.fix_nonhinting_font`.
-pub(crate) const NONHINTING_PREP_BYTES: [u8; 7] = [0xB8, 0x01, 0xFF, 0x85, 0xB0, 0x04, 0x8D];
+const NONHINTING_PREP_BYTES: [u8; 7] = [0xB8, 0x01, 0xFF, 0x85, 0xB0, 0x04, 0x8D];
 
 /// Finalizes a compiled `.ttf` and any requested first-class rename clones in a single parse pass,
 /// injecting `NONHINTING_PREP_BYTES` when `add_nonhinting_prep` is `true`.
@@ -75,19 +75,26 @@ fn build_clone_fonts(
             )
         })?
         .to_owned_table();
-    let base_family = base_name
-        .name_record
-        .iter()
-        .filter(|r| r.name_id == NameId::FAMILY_NAME)
-        .min_by_key(|r| match (r.platform_id, r.encoding_id, r.language_id) {
-            (3, 1, 0x0409) => 0,
-            (3, 10, 0x0409) => 1,
-            (3, _, 0x0409) => 2,
-            (3, _, _) => 3,
-            (0, _, _) => 4,
-            _ => 5,
-        })
-        .map(|r| r.string.as_str())
+    let pick_name = |id: NameId| {
+        base_name
+            .name_record
+            .iter()
+            .filter(|r| r.name_id == id)
+            .min_by_key(|r| match (r.platform_id, r.encoding_id, r.language_id) {
+                (3, 1, 0x0409) => 0,
+                (3, 10, 0x0409) => 1,
+                (3, _, 0x0409) => 2,
+                (3, _, _) => 3,
+                (0, _, _) => 4,
+                _ => 5,
+            })
+            .map(|r| r.string.as_str())
+    };
+    // Prefer unlinked ID 16 over style-linked ID 1 so non-RIBBI defaults (e.g. ID 1 = "My Icons
+    // Thin", ID 16 = "My Icons", ID 6 = "MyIcons-Thin") rewrite IDs 1, 3, 4, 6, 16, and 25 cleanly.
+    let base_family = pick_name(NameId::TYPOGRAPHIC_FAMILY_NAME)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| pick_name(NameId::FAMILY_NAME))
         .ok_or_else(|| {
             Error::font_table(
                 base_output_path,
@@ -1054,5 +1061,54 @@ mod tests {
         assert!(msg.contains("encoding=0"), "got: {msg}");
         assert!(msg.contains("language=0"), "got: {msg}");
         assert!(msg.contains("65536"), "got: {msg}");
+    }
+
+    #[test]
+    fn test_clone_of_prefers_typographic_family_name_for_non_ribbi_default() {
+        let rec = |id, s: &str| NameRecord::new(3, 1, 0x0409, id, s.to_owned().into());
+        let mut records = vec![
+            rec(NameId::FAMILY_NAME, "My Icons Thin"),
+            rec(NameId::SUBFAMILY_NAME, "Regular"),
+            rec(NameId::UNIQUE_ID, "1.000;VEND;MyIcons-Thin"),
+            rec(NameId::FULL_NAME, "My Icons Thin"),
+            rec(NameId::POSTSCRIPT_NAME, "MyIcons-Thin"),
+            rec(NameId::TYPOGRAPHIC_FAMILY_NAME, "My Icons"),
+            rec(NameId::TYPOGRAPHIC_SUBFAMILY_NAME, "Thin"),
+            rec(NameId::VARIATIONS_POSTSCRIPT_NAME_PREFIX, "MyIcons"),
+        ];
+        records.sort_by_key(|r| (r.platform_id, r.encoding_id, r.language_id, r.name_id));
+        let mut builder = FontBuilder::new();
+        builder.add_table(&Name::new(records)).unwrap();
+        let bytes = builder.build();
+        let built = finalize_font_and_clones(
+            &bytes,
+            "base",
+            Path::new("out/Base.ttf"),
+            false,
+            false,
+            &[CloneTargetSpec {
+                label: "alt".into(),
+                output_path: PathBuf::from("out/Alt.ttf"),
+                family_name: "Alt Icons".into(),
+            }],
+        )
+        .unwrap();
+        let fref = FontRef::new(&built[0].bytes).unwrap();
+        let name = fref.name().unwrap();
+        let get = |id: NameId| {
+            name.name_record()
+                .iter()
+                .find(|r| r.name_id() == id)
+                .unwrap()
+                .string(name.string_data())
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(get(NameId::FAMILY_NAME), "Alt Icons Thin");
+        assert_eq!(get(NameId::UNIQUE_ID), "1.000;VEND;AltIcons-Thin");
+        assert_eq!(get(NameId::FULL_NAME), "Alt Icons Thin");
+        assert_eq!(get(NameId::POSTSCRIPT_NAME), "AltIcons-Thin");
+        assert_eq!(get(NameId::TYPOGRAPHIC_FAMILY_NAME), "Alt Icons");
+        assert_eq!(get(NameId::VARIATIONS_POSTSCRIPT_NAME_PREFIX), "AltIcons");
     }
 }

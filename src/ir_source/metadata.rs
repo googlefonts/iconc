@@ -7,15 +7,17 @@ use fontdrasil::coords::{DesignLocation, NormalizedLocation, UserCoord, UserLoca
 use fontdrasil::types::{Axes, Axis, GlyphName};
 use fontir::error::Error;
 use fontir::ir::{
-    AxisValueLabel, DEFAULT_VENDOR_ID, GlobalMetrics, GlobalMetricsBuilder, GlyphOrder,
-    NameBuilder, NameKey, NamedInstance, StatAxis, StaticMetadata,
+    AxisValueLabel, DEFAULT_VENDOR_ID, FEATURE_WRITERS_LIB_KEY, GlobalMetric, GlobalMetrics,
+    GlobalMetricsBuilder, GlyphOrder, NameBuilder, NameKey, NamedInstance, StatAxis,
+    StaticMetadata,
 };
 use glyphs_reader::Font;
 use glyphs2fontir::source::{
     add_name_table_entries, names, populate_master_global_metrics, populate_misc_metadata,
     selection_flags, try_name_id,
 };
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use write_fonts::read::tables::gasp::GaspRangeBehavior;
 use write_fonts::tables::gasp::GaspRange;
 use write_fonts::tables::os2::SelectionFlags;
@@ -59,16 +61,21 @@ pub(super) fn build_static_metadata(
         None,
         false,
     )?;
+    let misc_source = sanitized_font_for_misc(source);
     populate_misc_metadata(
         &mut static_metadata.misc,
-        source,
+        &misc_source,
         default_src.master,
         None,
         flags,
     )?;
-    // Icon fonts emit custom ligature FEA directly and already decompose components in preflight.
+    // Icon fonts emit custom ligature FEA directly, decompose components in preflight, and
+    // project glyphs/.nam overrides independently of raw source `.uvNNN` entries.
     static_metadata.misc.feature_generation = Some(Vec::new());
     static_metadata.misc.decompose_components = None;
+    static_metadata.misc.unicode_variation_sequences.clear();
+    static_metadata.misc.gasp =
+        parse_explicit_gasp_ranges(source.custom_parameters.gasp_table.as_ref());
     let uses_default_gasp = static_metadata.misc.gasp.is_empty();
     if uses_default_gasp {
         static_metadata.misc.gasp.push(GaspRange {
@@ -184,6 +191,18 @@ pub(super) fn build_global_metrics(
             has_default = true;
         }
         populate_master_global_metrics(&mut builder, &src.nloc, source, src.master, None);
+        // `build_vertical` is `false`, so pin vertical metrics constant to avoid orphan `MVAR`
+        // deltas when master `vhea*` parameters differ.
+        for metric in [
+            GlobalMetric::VheaAscender,
+            GlobalMetric::VheaDescender,
+            GlobalMetric::VheaLineGap,
+            GlobalMetric::VheaCaretSlopeRise,
+            GlobalMetric::VheaCaretSlopeRun,
+            GlobalMetric::VheaCaretOffset,
+        ] {
+            builder.set(metric, src.nloc.clone(), 0.0);
+        }
     }
     if !has_default {
         return Err(Error::NoDefaultMaster);
@@ -221,10 +240,11 @@ fn build_names(
     flags: SelectionFlags,
 ) -> HashMap<NameKey, String> {
     // Delegate directly to `glyphs2fontir::source::names` whenever the target uses the source's
-    // own family name and default master (its `ExportStyle` always reads `source.default_master()`).
+    // own family name, default master (its `ExportStyle` always reads `source.default_master()`),
+    // and non-blank `vendorID` (`names()` does not normalize blank vendor strings to 4 spaces).
     if family_name_override.is_none()
-        && default_src.master.id == source.default_master().id
-        && default_src.style_name == source.default_master().name
+        && std::ptr::eq(default_src.master, source.default_master())
+        && source.vendor_id().is_none_or(|v| !v.trim().is_empty())
     {
         return names(source, None, flags);
     }
@@ -254,7 +274,7 @@ fn build_names(
     };
     builder.add(NameId::FAMILY_NAME, family.to_owned());
     builder.add(NameId::SUBFAMILY_NAME, subfamily.to_owned());
-    if family_name_override.is_some() || !builder.contains_key(NameId::TYPOGRAPHIC_FAMILY_NAME) {
+    if !builder.contains_key(NameId::TYPOGRAPHIC_FAMILY_NAME) {
         builder.add(NameId::TYPOGRAPHIC_FAMILY_NAME, family.to_owned());
     }
     if !builder.contains_key(NameId::TYPOGRAPHIC_SUBFAMILY_NAME) {
@@ -288,4 +308,42 @@ fn build_names(
         .filter(|v| !v.trim().is_empty())
         .unwrap_or(DEFAULT_VENDOR_ID);
     builder.build(vendor_id)
+}
+
+/// Clones `source` only when needed to drop out-of-range `openTypeHeadFlags` bits (avoiding
+/// shift overflow in `glyphs2fontir`) or unused `ufo2ft.featureWriters` userData.
+fn sanitized_font_for_misc(source: &Font) -> Cow<'_, Font> {
+    let bad_head_flags = source
+        .custom_parameters
+        .head_flags
+        .as_deref()
+        .is_some_and(|bits| bits.iter().any(|&b| !(0..16).contains(&b)));
+    let has_feature_writers = source.user_data.contains_key(FEATURE_WRITERS_LIB_KEY);
+    if !bad_head_flags && !has_feature_writers {
+        return Cow::Borrowed(source);
+    }
+    let mut owned = source.clone();
+    if let Some(bits) = &mut owned.custom_parameters.head_flags {
+        bits.retain(|&b| (0..16).contains(&b));
+    }
+    owned.user_data.remove(FEATURE_WRITERS_LIB_KEY);
+    Cow::Owned(owned)
+}
+
+/// Parses explicit `gasp Table` entries strictly (preserving valid `0x0000` and rejecting
+/// out-of-range PPEM values or negative/reserved behavior bits instead of truncating).
+fn parse_explicit_gasp_ranges(gasp_table: Option<&BTreeMap<i64, i64>>) -> Vec<GaspRange> {
+    gasp_table
+        .into_iter()
+        .flatten()
+        .filter_map(|(&max_ppem, &behavior)| {
+            let range_max_ppem = u16::try_from(max_ppem).ok()?;
+            let behavior_bits = u16::try_from(behavior).ok()?;
+            let range_gasp_behavior = GaspRangeBehavior::from_bits(behavior_bits)?;
+            Some(GaspRange {
+                range_max_ppem,
+                range_gasp_behavior,
+            })
+        })
+        .collect()
 }

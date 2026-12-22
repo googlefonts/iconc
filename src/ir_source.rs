@@ -1,6 +1,6 @@
 //! Zero-disk `fontir::source::Source` backed by pre-lowered in-memory master outlines.
 
-pub(crate) mod metadata;
+mod metadata;
 
 use crate::error::{Error as IconError, Result as IconResult};
 use crate::space::{FontSpace, is_on_point_axes, to_ir_axes};
@@ -486,12 +486,50 @@ versionMinor = 2;
     }
 
     #[test]
-    fn test_head_flags_forwards_valid_bit_indices() {
+    fn test_head_flags_ignores_out_of_range_and_misc_ignores_writers_and_uvs() {
+        use glyphs_reader::Plist;
+
         let mut font = sample_two_master_font();
-        font.custom_parameters.head_flags = Some(vec![0, 1]);
+        font.custom_parameters.head_flags = Some(vec![-1, 0, 1, 16, 100]);
+        font.user_data.insert(
+            fontir::ir::FEATURE_WRITERS_LIB_KEY.into(),
+            Plist::String("not-a-list".into()),
+        );
+        let mut uvs = font.glyphs.get(".notdef").unwrap().clone();
+        uvs.name = ".notdef.uv001".into();
+        font.glyphs.insert(".notdef.uv001".into(), uvs);
+        font.glyph_order.push(".notdef.uv001".into());
         let src = build_test_source(&font);
         let (meta, _) = take_once(&src.static_metadata, "static metadata").unwrap();
         assert_eq!(meta.misc.head_flags.bits(), 0x0003);
+        assert!(meta.misc.unicode_variation_sequences.is_empty());
+    }
+
+    #[test]
+    fn test_vhea_metrics_are_pinned_constant_and_blank_vendor_normalized() {
+        use fontir::ir::GlobalMetric;
+        use write_fonts::types::NameId;
+
+        let mut font = sample_two_master_font();
+        font.masters[0].custom_parameters.vhea_ascender = Some(500);
+        font.masters[1].custom_parameters.vhea_ascender = Some(700);
+        font.custom_parameters.vendor_id = Some("   ".into());
+        let src = build_test_source(&font);
+        let (meta, _) = take_once(&src.static_metadata, "static metadata").unwrap();
+        let unique_id = meta
+            .names
+            .iter()
+            .find(|(k, _)| k.name_id == NameId::UNIQUE_ID)
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(unique_id.contains(";    ;"), "got: {unique_id}");
+        let metrics = take_once(&src.global_metrics, "global metrics").unwrap();
+        assert!(
+            metrics
+                .deltas(GlobalMetric::VheaAscender)
+                .iter()
+                .all(|(_, v)| v.iter().all(|&x| x == 0.0))
+        );
     }
 
     #[test]
@@ -579,13 +617,26 @@ versionMinor = 2;
         let src = build_test_source(&font);
         assert!(src.uses_default_gasp());
 
-        // Out-of-range PPEM entries are ignored by glyphs2fontir; if none remain, falls back.
-        font.custom_parameters.gasp_table = Some(BTreeMap::from([(-1, 0x000F), (70_000, 0x000F)]));
+        // Out-of-range PPEM or behavior values are ignored; if none remain, falls back to default.
+        for bad in [
+            BTreeMap::from([(-1, 0x000F), (70_000, 0x000F)]),
+            BTreeMap::from([(65535, -1), (10, 70_001)]),
+        ] {
+            font.custom_parameters.gasp_table = Some(bad);
+            let src = build_test_source(&font);
+            assert!(src.uses_default_gasp());
+            let (meta, _) = take_once(&src.static_metadata, "static metadata").unwrap();
+            assert_eq!(meta.misc.gasp.len(), 1);
+            assert_eq!(meta.misc.gasp[0].range_gasp_behavior.bits(), 0x000F);
+        }
+
+        // Valid OpenType 0x0000 behavior is preserved and counts as an explicit gasp table.
+        font.custom_parameters.gasp_table = Some(BTreeMap::from([(65535, 0)]));
         let src = build_test_source(&font);
-        assert!(src.uses_default_gasp());
+        assert!(!src.uses_default_gasp());
         let (meta, _) = take_once(&src.static_metadata, "static metadata").unwrap();
         assert_eq!(meta.misc.gasp.len(), 1);
-        assert_eq!(meta.misc.gasp[0].range_gasp_behavior.bits(), 0x000F);
+        assert_eq!(meta.misc.gasp[0].range_gasp_behavior.bits(), 0x0000);
 
         // Valid explicit gasp entries suppress the default non-hinting gasp/prep fallback.
         font.custom_parameters.gasp_table = Some(BTreeMap::from([(8, 0x0002), (65535, 0x000F)]));

@@ -11,7 +11,8 @@ use fontir::ir;
 use kurbo::{BezPath, PathEl, Point};
 use std::collections::{HashMap, HashSet};
 
-/// Per-axis design-space tolerance for matching master and default locations.
+/// Per-axis design-space tolerance for deduplicating mapping locations and matching near-default
+/// dropped axes.
 pub(crate) const LOCATION_EPSILON: f64 = 1e-9;
 
 /// Reusable per-thread flat scratch buffers eliminating per-glyph `Vec<f64>` heap allocations.
@@ -27,6 +28,7 @@ pub(crate) struct SynthScratch {
 pub(crate) struct SynthVariationPlan {
     axis_order: Vec<Tag>,
     authored_locs: Vec<NormalizedLocation>,
+    authored_is_default: Vec<bool>,
     default_master_idx: usize,
     synth_locs: Vec<NormalizedLocation>,
     target_weights: Vec<Vec<(usize, f64)>>,
@@ -44,20 +46,23 @@ pub(crate) fn build_synth_variation_plan(
         .iter()
         .map(|m| to_fitted_normalized_location(axes, m))
         .collect();
-    let default_master_idx = authored_locs
+    let authored_is_default: Vec<bool> = source_locations
         .iter()
-        .position(NormalizedLocation::is_default)
-        .unwrap_or(0);
+        .map(|m| is_exact_default(axes, m))
+        .collect();
+    let default_master_idx = authored_is_default.iter().position(|&d| d).unwrap_or(0);
     let synth_locs: Vec<NormalizedLocation> = target_locations
         .iter()
         .map(|m| to_fitted_normalized_location(axes, m))
         .collect();
     let source_refs: Vec<&NormalizedLocation> = authored_locs.iter().collect();
-    let target_weights = compile_weights(&axis_order, &source_refs, &synth_locs)?;
+    let target_weights =
+        compile_weights(&axis_order, &source_refs, &authored_is_default, &synth_locs)?;
 
     Ok(SynthVariationPlan {
         axis_order,
         authored_locs,
+        authored_is_default,
         default_master_idx,
         synth_locs,
         target_weights,
@@ -94,14 +99,20 @@ pub(crate) fn execute_schedule_for_masters(
 
     // Sparse fallback when a glyph is defined only in a subset of masters.
     let mut present_locs = Vec::with_capacity(masters.len());
+    let mut present_is_default = Vec::with_capacity(masters.len());
     let mut present_masters = Vec::with_capacity(masters.len());
     let mut template = None;
-    for (slot, loc) in masters.iter().zip(&plan.authored_locs) {
+    for ((slot, loc), &is_def) in masters
+        .iter()
+        .zip(&plan.authored_locs)
+        .zip(&plan.authored_is_default)
+    {
         if let Some(m) = slot.as_ref() {
-            if template.is_none() && loc.is_default() {
+            if template.is_none() && is_def {
                 template = Some(m);
             }
             present_locs.push(loc);
+            present_is_default.push(is_def);
             present_masters.push(m);
         }
     }
@@ -111,7 +122,12 @@ pub(crate) fn execute_schedule_for_masters(
         )));
     };
 
-    let sub_weights = compile_weights(&plan.axis_order, &present_locs, &plan.synth_locs)?;
+    let sub_weights = compile_weights(
+        &plan.axis_order,
+        &present_locs,
+        &present_is_default,
+        &plan.synth_locs,
+    )?;
     apply_weights(&sub_weights, glyph_name, present_masters, template, scratch)
 }
 
@@ -166,6 +182,7 @@ pub(crate) fn prepare_synth_space_in_memory(space: &mut FontSpace) -> Result<Vec
 fn compile_weights(
     axis_order: &[Tag],
     source_locs: &[&NormalizedLocation],
+    is_default: &[bool],
     target_locs: &[NormalizedLocation],
 ) -> Result<Vec<Vec<(usize, f64)>>> {
     if source_locs.is_empty() {
@@ -182,7 +199,7 @@ fn compile_weights(
     if unique_sources.len() == 1 {
         return Ok(vec![vec![(unique_sources[0].0, 1.0)]; target_locs.len()]);
     }
-    if !unique_sources.iter().any(|&(_, loc)| loc.is_default()) {
+    if !is_default.iter().any(|&d| d) {
         return Err(Error::Synth(
             "Cannot synthesize masters without a source master at the default location".into(),
         ));
@@ -210,8 +227,13 @@ fn compile_weights(
     target_locs
         .iter()
         .map(|target| {
-            let sparse: Vec<(usize, f64)> = model
-                .interpolate_from_deltas(target, &basis_deltas)
+            let weights = model.interpolate_from_deltas(target, &basis_deltas);
+            if weights.iter().any(|w| !w.is_finite()) {
+                return Err(Error::Synth(format!(
+                    "Non-finite interpolation weight for synthesized location {target:?}"
+                )));
+            }
+            let sparse: Vec<(usize, f64)> = weights
                 .into_iter()
                 .enumerate()
                 .filter(|&(_, w)| w != 0.0)
@@ -408,6 +430,16 @@ fn to_fitted_normalized_location(axes: &Axes, design_loc: &DesignLocation) -> No
             (axis.tag, coord)
         })
         .collect()
+}
+
+/// Checks exact design-space equality against `axes`'s defaults (avoiding `f64` rounding of
+/// sub-ULP off-default values like `-1e-15` to normalized `0.0`).
+fn is_exact_default(axes: &Axes, design_loc: &DesignLocation) -> bool {
+    axes.iter().all(|axis| {
+        design_loc
+            .get(axis.tag)
+            .is_none_or(|val| val.to_f64() == axis.default.to_design(&axis.converter).to_f64())
+    })
 }
 
 /// Returns `true` if `a` and `b` cover the same axis tags within [`LOCATION_EPSILON`].
@@ -756,6 +788,18 @@ mod tests {
                 Err(Error::Synth(_))
             ));
         }
+        // Sub-ULP off-default values that round to normalized 0.0 (e.g. -1e-15 on [-50, 0, 200])
+        // are also rejected as missing an exact default master.
+        let grad = Tag::new(b"GRAD");
+        let grad_axes = to_ir_axes(&[axis("GRAD", "Grade", -50.0, 0.0, 200.0, vec![])]).unwrap();
+        assert!(matches!(
+            build_synth_variation_plan(
+                &grad_axes,
+                &[loc(&[(grad, -1e-15)]), loc(&[(grad, 200.0)])],
+                &[loc(&[(grad, 100.0)])],
+            ),
+            Err(Error::Synth(_))
+        ));
 
         // Single authored master at origin remains supported.
         let single_plan =

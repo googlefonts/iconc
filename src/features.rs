@@ -91,13 +91,13 @@ pub(crate) fn generate_ligatures_fea<S: AsRef<str>>(
     let codepoint_only: HashSet<Cow<'_, str>> = cfg
         .codepoint_only_aliases
         .iter()
-        .map(|s| normalize_glyph_name(s))
+        .filter_map(|s| normalize_codepoint_key(s))
         .collect();
 
     let glyph_entries = glyph_names.iter().filter_map(|g| {
         let name = g.as_ref();
         (is_ligature_eligible(name, use_digit_prefix) && is_valid_fea_glyph_name(name))
-            .then(|| (expand_ligature_tokens(name, true, use_digit_prefix), name))
+            .then(|| (expand_ligature_tokens(name, use_digit_prefix), name))
     });
     let mut normalized_aliases: HashMap<Cow<'_, str>, Cow<'_, str>> = HashMap::new();
     for (a, t) in &cfg.aliases {
@@ -113,7 +113,6 @@ pub(crate) fn generate_ligatures_fea<S: AsRef<str>>(
     let alias_entries = cfg.aliases.keys().filter_map(|alias| {
         let norm_alias = normalize_codepoint_key(alias)?;
         if codepoint_only.contains(norm_alias.as_ref())
-            || is_alias_excluded(alias, excluded_names, exclude_regex)
             || !is_ligature_eligible(alias, use_digit_prefix)
         {
             return None;
@@ -127,12 +126,7 @@ pub(crate) fn generate_ligatures_fea<S: AsRef<str>>(
         (target != norm_alias.as_ref()
             && is_valid_fea_glyph_name(target)
             && glyph_set.contains(target))
-        .then(|| {
-            (
-                expand_ligature_tokens(alias, true, use_digit_prefix),
-                target,
-            )
-        })
+        .then(|| (expand_ligature_tokens(alias, use_digit_prefix), target))
     });
 
     // `write_fonts::LigatureSubBuilder` sorts each `LigatureSet` by descending component count and
@@ -215,17 +209,10 @@ pub(crate) fn generate_variation_rules<S: AsRef<str>>(
 }
 
 /// Expands an icon name into space-separated AFDKO glyph tokens (e.g. `home_app` ->
-/// `h o m e underscore a p p`, `arrow-left` -> `a r r o w hyphen l e f t`).
-fn expand_ligature_tokens(
-    input: &str,
-    strip_leading_underscore: bool,
-    use_digit_prefix: bool,
-) -> String {
-    let s = if strip_leading_underscore {
-        input.strip_prefix('_').unwrap_or(input)
-    } else {
-        input
-    };
+/// `h o m e underscore a p p`, `arrow-left` -> `a r r o w hyphen l e f t`), stripping a single
+/// leading `_`.
+fn expand_ligature_tokens(input: &str, use_digit_prefix: bool) -> String {
+    let s = input.strip_prefix('_').unwrap_or(input);
     let mut out = String::with_capacity(s.len() * 3 + 16);
     for (idx, ch) in s.chars().enumerate() {
         if idx > 0 {
@@ -291,14 +278,14 @@ mod tests {
 
     #[test]
     fn test_expand_ligature_tokens() {
-        for (input, strip, prefix, expected) in [
-            ("home_2", false, true, "h o m e underscore digit_two"),
-            ("home_2", false, false, "h o m e underscore two"),
-            ("arrow-left", false, false, "a r r o w hyphen l e f t"),
-            ("_10k", true, true, "digit_one digit_zero k"),
-            ("__", false, true, "underscore underscore"),
+        for (input, prefix, expected) in [
+            ("home_2", true, "h o m e underscore digit_two"),
+            ("home_2", false, "h o m e underscore two"),
+            ("arrow-left", false, "a r r o w hyphen l e f t"),
+            ("_10k", true, "digit_one digit_zero k"),
+            ("__", true, "underscore"),
         ] {
-            assert_eq!(expand_ligature_tokens(input, strip, prefix), expected);
+            assert_eq!(expand_ligature_tokens(input, prefix), expected);
         }
     }
 

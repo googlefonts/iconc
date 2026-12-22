@@ -430,7 +430,8 @@ fn fit_inside(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, tol: f64, depth: u32) -> b
         return true;
     }
     let mid = (p0 + 3.0 * (p1 + p2) + p3) * 0.125;
-    if mid.hypot() > tol {
+    let mid_len = mid.hypot();
+    if mid_len.is_nan() || mid_len > tol {
         return false;
     }
     if depth > 24 {

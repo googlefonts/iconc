@@ -149,7 +149,7 @@ iconc [OPTIONS] [MANIFEST]...
 | `[MANIFEST]...` | One or more JSON source manifest files (0 manifests errors even without `-o`). |
 | `-o, --output-dir <DIR>` | Output root directory (required unless `--list`; empty/whitespace-only rejected). |
 | `-t, --target <ID>` | Build only the named target ID(s) (repeatable). |
-| `--list` | Print all target IDs and output paths (appending `(clone_of: <base>)` for clones) and exit. Once `clap` parses arguments (it still rejects empty `""` for `-o`, `-i`, and `--codepoints`, and invalid values for `--tt-curves`, `-j`, and `--parallel-fonts`), `--list` ignores `-t`, `-o`, `-i`, `--codepoints`, `--tt-curves`, `-j`, and `--parallel-fonts`. |
+| `--list` | Print all target IDs and output paths (appending `(clone_of: <base>)` for clones) and exit. Once `clap` parses arguments (it still rejects empty `""` for `[MANIFEST]`, `-o`, `-i`, and `--codepoints`, and invalid values for `--tt-curves`, `-j`, and `--parallel-fonts`), `--list` ignores `-t`, `-o`, `-i`, `--codepoints`, `--tt-curves`, `-j`, and `--parallel-fonts`. |
 | `-i, --source <PATH>` | Override the manifest `source` path (`.glyphspackage` or `.glyphs`; single manifest only; empty/whitespace-only rejected). |
 | `--codepoints <PATH>` | Override the codepoints file path (standard `.nam` by default; accepted with multiple manifests, overriding all; empty/whitespace-only rejected). |
 | `--tt-curves <MODE>` | Curve mode: `fontc` (default) or `builtin` (ASCII case-insensitive). |
@@ -208,8 +208,8 @@ as `0.0` (falling back to `(0, 0, 0)` only when no finite master values exist,
 e.g. zero masters), and undergo the same validation as configured `axes[]`
 (valid tag, non-empty/non-whitespace `name`, and `Fixed` 16.16 bounds). For
 surviving point axes (`min == max`), masters (authored or synthesized) whose
-coordinate differs from the axis's default design coordinate by more than `1e-9`
-are filtered out after synthesis (both before per-target `drop_axes` on other
+coordinate differs from the axis's exact default design coordinate are filtered
+out after synthesis (both before per-target `drop_axes` on other
 axes and when building IR sources). Compilation requires an **authored** master
 (not synthesized) at the exact combined default design location across all
 surviving axes, or fails with `Error::Fontc` (reporting `No default master`).
@@ -393,8 +393,8 @@ then first alias in manifest order:
 ### `presets` and `targets`
 
 Each entry in `presets` accepts only `exclude`, `exclude_glyphs`, `rename`, and
-`exclude_siblings`. Each target in `targets` is either a **compiled target** or
-a **`clone_of` target**:
+`exclude_siblings`. Each target in `targets` (keyed by a non-empty, non-whitespace ID) is either a
+**compiled target** or a **`clone_of` target**:
 
 | Field | Applies To | Description |
 | :--- | :--- | :--- |
@@ -437,8 +437,8 @@ a **`clone_of` target**:
    codepoints). Tags are validated without trimming; empty/unknown tags,
    duplicate padded tags (e.g. `["ab", "ab  "]`), and invalid non-empty
    `axis.map` values are rejected. Masters off any **surviving** point axis
-   (`min == max`, beyond `1e-9`) are filtered out after synthesis and before
-   grouping (dropped point axes themselves remain checked by `drop_axes`).
+   (`min == max`, exact design coordinate) are filtered out after synthesis and
+   before grouping (dropped point axes themselves remain checked by `drop_axes`).
    Masters and named instances are grouped by their **final** surviving axes'
    exact design coordinates; within each group, exact matches (`==`) on every
    dropped axis's default design coordinate are preferred over near matches
@@ -455,7 +455,8 @@ a **`clone_of` target**:
    (explicit empty JSON arrays/objects like `drop_axes: []` are accepted).
    Clones copy the compiled base target's bytes and rewrite family-derived
    `name` records (`1`, `3`, `4`, `6`, `16`, `21`, `25`) without re-running
-   `fontc`, validating every `name` record's encoding and encoded byte length
+   `fontc` (reading the base family name from non-blank `TYPOGRAPHIC_FAMILY_NAME`
+   ID `16` when present, falling back to `FAMILY_NAME` ID `1`), validating every `name` record's encoding and encoded byte length
    before serialization (failing with `Error::FontTable` on non-MacRoman
    characters in MacRoman `(1, 0)` records, unsupported
    `(platform_id, encoding_id)` encodings, or any record exceeding 65,535
@@ -556,8 +557,9 @@ dependencies when built with `default-features = false`:
   feature): Reusable CLI runner for thin environment-specific wrappers, with
   `CliArgs` methods `parse_args`, `run`, and `run_with_codepoints_loader` (when
   `--jobs` > 0 and `--list` is not set, Rayon's global thread pool is
-  initialized only after checking that manifests are provided and
-  `-o`/`--codepoints` are non-blank).
+  initialized only after checking that manifests are provided,
+  `-o`/`--codepoints`/`-i` are non-blank, and `-i` is not combined with multiple
+  manifests).
 - `Error` / `Result`: Typed error enum.
 
 ```rust
@@ -604,23 +606,37 @@ callers control logging through their own subscriber.
   generated `rlig` ASCII ligatures and `rclt` variation rules. Kerning, mark
   anchors, `GDEF` categories, `COLR`/`CPAL`, and custom `.fea` code from the
   Glyphs source are not compiled.
-- **Non-hinting defaults:** Source `fontinfo.plist` (or `.glyphs`) properties—including
-  `licenses` and `designers` (and other standard `name` properties from the
-  default locale, except `postscriptFullName` / ID `4` and `compatibleFullNames`
-  / ID `18`), `panose`/`openTypeOS2Panose`,
-  `isFixedPitch`/`postscriptIsFixedPitch`, `openTypeHeadFlags`,
-  `gasp Table`/`GASP Table`, and `meta Table`—are forwarded (`panose` and
-  `meta Table` also check the default authored master, overriding font-level).
-  Master `openTypeHheaCaretSlope{Rise,Run}`, `openTypeHheaCaretOffset`,
-  `vheaVert{,Typo}{Ascender,Descender,LineGap}` /
-  `openTypeVheaVertTypo{Ascender,Descender,LineGap}`,
-  `openTypeVheaCaretSlope{Rise,Run}`, and `openTypeVheaCaretOffset` custom
-  parameters are not forwarded (`hhea` caret values use `italic_angle`-derived
-  defaults, and vertical metrics are not emitted). When no custom `gasp Table`
-  is set—or it has no valid entries—compiled fonts emit non-hinting `gasp` and
-  `prep` tables. `MVAR` is emitted automatically whenever `MVAR`-relevant global
-  metrics vary across authored masters (synthesized masters are skipped) and
-  variable axes remain.
+- **Non-hinting defaults & metadata:** Source `fontinfo.plist` (or `.glyphs`)
+  metadata and global metrics are delegated to `glyphs2fontir` (so defaults
+  match `fontc`/`glyphsLib`):
+  - **Names:** Standard `name` properties (except `postscriptFullName` / ID `4`
+    and `compatibleFullNames` / ID `18`) are forwarded—including localized names
+    when using the source's own family name, default master, and non-blank
+    `vendorID` (overriding `family_name`, selecting another default master, or
+    using a blank `vendorID` uses default-locale properties only).
+  - **Embedding (`OS/2.fsType`):** Defaults to `8` (Editable embedding) when
+    omitted, matching `fontc`/`glyphsLib`; set font-level `fsType = ()` (empty
+    array of bit indices) for `0` (Installable embedding).
+  - **Misc parameters:** `panose`/`openTypeOS2Panose` and `meta Table` check an
+    active matching `Variable` export instance first, then the default authored
+    master, then font level. `isFixedPitch`/`postscriptIsFixedPitch`, `date`
+    (to `head.created`), `Has WWS Names` / master-name style flags, and
+    `vendorID` (truncated to 4 bytes with a warning if longer) are forwarded.
+    `openTypeHeadFlags` ignores bit indices outside `0..16`. Unused
+    `com.github.googlei18n.ufo2ft.featureWriters` `userData` and raw source
+    `.uvNNN` Unicode variation sequences are ignored/cleared.
+  - **Metrics & `MVAR`:** Master global metrics fall back to font-level custom
+    parameters and `glyphsLib` defaults (e.g. `underlinePosition = -100`,
+    `underlineThickness = 50`), and include `openTypeHheaCaretSlope{Rise,Run}`
+    and `openTypeHheaCaretOffset`. Vertical tables (`vhea`/`vmtx`/`VVAR`) and
+    vertical `MVAR` deltas remain disabled; `MVAR` is emitted automatically
+    whenever horizontal/other `MVAR`-relevant global metrics vary across
+    authored masters (synthesized masters are skipped) and variable axes remain.
+  - **`gasp` and `prep`:** `gasp Table`/`GASP Table` entries are validated
+    strictly (valid OpenType `0x0000` is preserved; out-of-range PPEM values or
+    negative/reserved behavior bits are ignored). When no valid entry remains,
+    compiled fonts emit non-hinting `gasp` (`0xFFFF -> 0x000F`) and `prep`
+    tables.
 
 ---
 

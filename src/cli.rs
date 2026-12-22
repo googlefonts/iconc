@@ -70,7 +70,8 @@ impl CliArgs {
     ///
     /// `--list` returns before configuring Rayon. `--jobs 0` is a no-op (leaving Rayon's default
     /// pool untouched), and `--jobs > 0` configures the global pool after checking that manifests
-    /// are provided and `-o`/`--codepoints` are non-blank.
+    /// are provided, `-o`/`--codepoints`/`--source` are non-blank, and `--source` is not combined
+    /// with multiple manifests.
     pub fn run(&self, files: &dyn FileProvider) -> ExitCode {
         self.run_with_codepoints_loader(files, None)
     }
@@ -156,6 +157,16 @@ impl CliArgs {
         if self.codepoints.as_deref().is_some_and(is_blank_path) {
             return Err(Error::InvalidConfig(
                 "--codepoints override path must not be empty".into(),
+            ));
+        }
+        if self.source.as_deref().is_some_and(is_blank_path) {
+            return Err(Error::InvalidConfig(
+                "--source override path must not be empty".into(),
+            ));
+        }
+        if self.source.is_some() && self.manifests.len() > 1 {
+            return Err(Error::InvalidConfig(
+                "--source override cannot be used with multiple source manifests".into(),
             ));
         }
         self.configure_thread_pool();
@@ -425,10 +436,27 @@ versionMinor = 0;
 
         let err = CliArgs {
             codepoints: Some(PathBuf::from("   ")),
-            ..base
+            ..base.clone()
         }
         .execute(&iconc::StdFileProvider, None)
         .unwrap_err();
         assert!(err.to_string().contains("--codepoints"), "got: {err}");
+
+        let err = CliArgs {
+            source: Some(PathBuf::from("   ")),
+            ..base.clone()
+        }
+        .execute(&iconc::StdFileProvider, None)
+        .unwrap_err();
+        assert!(err.to_string().contains("--source"), "got: {err}");
+
+        let err = CliArgs {
+            manifests: vec![PathBuf::from("a.json"), PathBuf::from("b.json")],
+            source: Some(PathBuf::from("s.glyphs")),
+            ..base
+        }
+        .execute(&iconc::StdFileProvider, None)
+        .unwrap_err();
+        assert!(err.to_string().contains("multiple"), "got: {err}");
     }
 }
