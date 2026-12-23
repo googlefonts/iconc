@@ -23,4 +23,3 @@ pub use codepoints::{CodepointMap, CodepointsParser, parse_nam};
 pub use compiler::{BuiltFont, Compiler, TargetInfo};
 pub use error::{Error, Result};
 pub use glyphs_reader::{FileReader, StdFileReader};
-pub use outline::CurveMode;

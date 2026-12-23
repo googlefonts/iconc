@@ -5,7 +5,7 @@ use crate::files::Files;
 use crate::ir_source::{IconSource, SharedSource};
 use crate::manifest::{Manifest, Target};
 use crate::masters::DesignSpace;
-use crate::outline::{CurveMode, Outline, has_ignored_parts};
+use crate::outline::{Outline, has_ignored_parts};
 use crate::target::TargetPlan;
 use crate::{Error, Result};
 use fontdrasil::types::Tag;
@@ -51,7 +51,6 @@ pub struct Compiler<'a> {
     pub source: Option<PathBuf>,
     /// Codepoints to use instead of the file in the manifest.
     pub codepoints: Option<CodepointMap>,
-    pub curve_mode: CurveMode,
     /// Reads the manifests and everything they refer to.
     pub files: &'a (dyn FileReader + Sync),
     /// Parses the codepoints files of the manifests.
@@ -65,7 +64,6 @@ impl Default for Compiler<'_> {
             targets: Vec::new(),
             source: None,
             codepoints: None,
-            curve_mode: CurveMode::default(),
             files: &StdFileReader,
             parse_codepoints: &parse_nam,
         }
@@ -193,11 +191,10 @@ impl Compiler<'_> {
             ignored.sort_unstable();
             log::warn!("open paths and alternate layers are left out: {ignored:?}");
         }
-        let curve_mode = self.curve_mode;
         let outlines = (drawings.into_par_iter())
             .map(|i| {
                 let glyph = &font.glyphs[&font.glyph_order[i]];
-                Ok((i, Outline::read(&font, glyph, curve_mode)?))
+                Ok((i, Outline::read(&font, glyph)?))
             })
             .collect::<Result<HashMap<_, _>>>()?;
         // They take up a lot of memory, which `fontc` needs.

@@ -1,23 +1,10 @@
-//! Glyph outlines: read from the source, converted to quadratics, and blended into masters.
-
-mod curves;
+//! Glyph outlines: read from the source and blended into masters.
 
 use crate::{Error, Result};
 use fontir::error::PathConversionError;
 use fontir::ir::{GlyphInstance, GlyphPathBuilder};
 use glyphs_reader::{Font, FontMaster, Glyph, Layer, Node, NodeType, Shape};
 use kurbo::{BezPath, Point};
-
-/// How cubic curves become the quadratic ones of TrueType.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
-pub enum CurveMode {
-    /// Leave it to `fontc` (cu2qu), preserving exact floating-point coordinates and start points.
-    #[default]
-    Fontc,
-    /// Keep end tangents and use fewer points, like fonts converted in the source editor.
-    Builtin,
-}
 
 /// Whether `glyph` has open paths, or layers that do not belong to one master.
 pub(crate) fn has_ignored_parts(glyph: &Glyph) -> bool {
@@ -35,16 +22,14 @@ pub(crate) struct Outline {
 
 impl Outline {
     /// Reads how each master of `font` draws a glyph; `None` if a master does not.
-    pub(crate) fn read(font: &Font, glyph: &Glyph, curves: CurveMode) -> Result<Vec<Option<Self>>> {
-        // Already-quadratic glyphs (no cubics) keep their pre-converted points unrounded.
-        let round = curves == CurveMode::Builtin && !is_already_quadratic(font, glyph);
+    pub(crate) fn read(font: &Font, glyph: &Glyph) -> Result<Vec<Option<Self>>> {
         let mut outlines = (font.masters.iter())
             .map(|master| {
                 let Some(layer) = layer_of(glyph, master) else {
                     return Ok(None);
                 };
                 let mut contours = Vec::new();
-                decompose(font, master, layer, round, &mut contours)?;
+                decompose(font, master, layer, &mut contours)?;
                 let width = layer.width.into_inner();
                 Ok(Some(Self { width, contours }))
             })
@@ -57,30 +42,11 @@ impl Outline {
                 glyph.name
             )));
         }
-        let scale = f64::from(font.units_per_em) / curves::EM;
-        for i in 0..drawn.first().map_or(0, |outline| outline.contours.len()) {
-            let mut contour: Vec<_> = drawn.iter_mut().map(|o| &mut o.contours[i]).collect();
-            match curves {
-                CurveMode::Builtin => {
-                    // One master decides for all, to keep them compatible.
-                    let start = contour.last().map_or(0, |nodes| start_of(nodes));
-                    for nodes in &mut contour {
-                        nodes.rotate_left(start);
-                    }
-                    curves::convert(&mut contour, scale);
-                }
-                CurveMode::Fontc => {
-                    // Matches `glyphs2fontir`: Glyphs stores a closed contour's start node last,
-                    // except for implied all-off-curve quadratic contours.
-                    if contour
-                        .first()
-                        .is_some_and(|nodes| nodes.iter().any(Node::is_on_curve))
-                    {
-                        for nodes in &mut contour {
-                            nodes.rotate_right(1);
-                        }
-                    }
-                }
+        // Matches `glyphs2fontir`: Glyphs stores a closed contour's start node last, except for
+        // implied all-off-curve quadratic contours.
+        for nodes in drawn.iter_mut().flat_map(|outline| &mut outline.contours) {
+            if nodes.iter().any(Node::is_on_curve) {
+                nodes.rotate_right(1);
             }
         }
         Ok(outlines)
@@ -123,54 +89,6 @@ impl Outline {
     }
 }
 
-/// Whether `glyph` (including its components) has quadratic curves and no cubics.
-fn is_already_quadratic(font: &Font, glyph: &Glyph) -> bool {
-    fn visit<'a>(
-        font: &'a Font,
-        glyph: &'a Glyph,
-        seen: &mut Vec<&'a str>,
-        has_quad: &mut bool,
-    ) -> bool {
-        for shape in glyph
-            .layers
-            .iter()
-            .filter(|layer| layer.is_master())
-            .flat_map(|layer| &layer.shapes)
-        {
-            match shape {
-                Shape::Path(path) if path.closed => {
-                    for node in &path.nodes {
-                        match node.node_type {
-                            NodeType::Curve | NodeType::CurveSmooth => return true,
-                            NodeType::QCurve | NodeType::QCurveSmooth => *has_quad = true,
-                            _ => {}
-                        }
-                    }
-                }
-                Shape::Component(component) => {
-                    if seen.is_empty() {
-                        seen.push(glyph.name.as_str());
-                    }
-                    if !seen.contains(&component.name.as_str())
-                        && let Some(base) = font.glyphs.get(&component.name)
-                    {
-                        seen.push(base.name.as_str());
-                        if visit(font, base, seen, has_quad) {
-                            return true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-    let mut seen = Vec::new();
-    let mut has_quad = false;
-    let has_cubic = visit(font, glyph, &mut seen, &mut has_quad);
-    has_quad && !has_cubic
-}
-
 fn layer_of<'a>(glyph: &'a Glyph, master: &FontMaster) -> Option<&'a Layer> {
     (glyph.layers.iter()).find(|layer| layer.is_master() && layer.layer_id == master.id)
 }
@@ -180,18 +98,12 @@ fn decompose(
     font: &Font,
     master: &FontMaster,
     layer: &Layer,
-    round: bool,
     contours: &mut Vec<Vec<Node>>,
 ) -> Result<()> {
     for shape in &layer.shapes {
         match shape {
             Shape::Path(path) if path.closed && !path.nodes.is_empty() => {
-                let mut nodes = path.nodes.clone();
-                if round {
-                    // Source editors do this before they convert curves.
-                    nodes.iter_mut().for_each(|node| node.pt = node.pt.round());
-                }
-                contours.push(nodes);
+                contours.push(path.nodes.clone());
             }
             Shape::Path(_) => {}
             Shape::Component(component) => {
@@ -204,7 +116,7 @@ fn decompose(
                         ))
                     })?;
                 let start = contours.len();
-                decompose(font, master, base, round, contours)?;
+                decompose(font, master, base, contours)?;
                 for node in contours[start..].iter_mut().flatten() {
                     node.pt = component.transform * node.pt;
                 }
@@ -212,29 +124,6 @@ fn decompose(
         }
     }
     Ok(())
-}
-
-/// Index of the node that a contour starts from in `CurveMode::Builtin`.
-///
-/// It is the last on-curve point when the list starts in the middle of a curve. A list from a line
-/// to a curve does not tell whether it starts at its first or last node. Editors start from the
-/// lowest, then leftmost, point, so take the last node if that is the one.
-fn start_of(nodes: &[Node]) -> usize {
-    let is_line = |node: &Node| matches!(node.node_type, NodeType::Line | NodeType::LineSmooth);
-    let last = nodes.len() - 1;
-    if !nodes[0].is_on_curve() {
-        return nodes.iter().rposition(Node::is_on_curve).unwrap_or(0);
-    }
-    if !is_line(&nodes[0]) || !nodes[last].is_on_curve() || is_line(&nodes[last]) {
-        return 0;
-    }
-    let lowest = (nodes.iter().filter(|node| node.is_on_curve()))
-        .min_by(|a, b| a.pt.y.total_cmp(&b.pt.y).then(a.pt.x.total_cmp(&b.pt.x)));
-    if lowest.is_some_and(|node| node.pt == nodes[last].pt) {
-        last
-    } else {
-        0
-    }
 }
 
 fn to_path(nodes: &[Node]) -> std::result::Result<BezPath, PathConversionError> {
@@ -261,9 +150,9 @@ mod tests {
     const SQUARE: &str = "(0,0,l),(100,0,l),(100,100,l),(0,100,l)";
 
     /// Points of the contours that `glyph` has in the default master.
-    fn read_with(glyphs: &[String], name: &str, mode: CurveMode) -> Result<Vec<Vec<(f64, f64)>>> {
+    fn read(glyphs: &[String], name: &str) -> Result<Vec<Vec<(f64, f64)>>> {
         let font = font(glyphs);
-        let outlines = Outline::read(&font, &font.glyphs[name], mode)?;
+        let outlines = Outline::read(&font, &font.glyphs[name])?;
         let points = |nodes: &Vec<Node>| nodes.iter().map(|node| node.pt.into()).collect();
         Ok(outlines[0]
             .as_ref()
@@ -275,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn fontc_preserves_fractional_coords_while_builtin_rounds() {
+    fn preserves_fractional_coords() {
         let icon = "\
 { closed = 0; nodes = ((0,0,l),(9,9,l)); },
 { closed = 1; nodes = ((0.4,0,l),(99.6,0,l),(50,50.5,l)); },
@@ -284,66 +173,33 @@ mod tests {
             glyph("dot", 0, [&closed(SQUARE); 3]),
             glyph("icon", 0, [icon; 3]),
         ];
-        // Fontc preserves exact fractional coords and rotates Glyphs closed contour right by 1.
+        // The start node of a closed contour comes last in a Glyphs source.
         assert_eq!(
-            read_with(&glyphs, "icon", CurveMode::Fontc).unwrap(),
+            read(&glyphs, "icon").unwrap(),
             [
                 vec![(50.0, 50.5), (0.4, 0.0), (99.6, 0.0)],
                 vec![(100.0, 50.0), (100.0, 0.0), (150.0, 0.0), (150.0, 50.0)],
             ]
         );
-        // Builtin applies rounding and FontLab start-point convention.
+    }
+
+    #[test]
+    fn keeps_quadratic_curves() {
+        let quad = closed("(100,100,l),(200,300,o),(300,200,q)");
+        // Without on-curve points, no node is the start of the contour.
+        let circle = closed("(0,0,o),(9,0,o),(9,9,o),(0,9,o)");
+        let shapes = format!("{quad}, {circle}");
+        let font = font(&[glyph("icon", 0, [&shapes; 3])]);
+        let outlines = Outline::read(&font, &font.glyphs["icon"]).unwrap();
+        let contours = outlines[0].as_ref().unwrap().to_ir().unwrap().contours;
+        let paths: Vec<String> = contours.iter().map(BezPath::to_svg).collect();
         assert_eq!(
-            read_with(&glyphs, "icon", CurveMode::Builtin).unwrap(),
+            paths,
             [
-                vec![(0.0, 0.0), (100.0, 0.0), (50.0, 51.0)],
-                vec![(100.0, 0.0), (150.0, 0.0), (150.0, 50.0), (100.0, 50.0)],
+                "M300,200 L100,100 Q200,300 300,200 Z",
+                "M0,4.5 Q0,0 4.5,0 Q9,0 9,4.5 Q9,9 4.5,9 Q0,9 0,4.5 Z",
             ]
         );
-    }
-
-    #[test]
-    fn builtin_skips_rounding_already_quadratic_glyphs() {
-        let quad = closed("(100.25,100.75,l),(200.5,300.5,o),(300.25,200.75,q)");
-        let glyphs = [
-            glyph("quad", 0, [&quad; 3]),
-            glyph("quad_comp", 0, ["{ ref = quad; }"; 3]),
-        ];
-        let expected = [vec![(100.25, 100.75), (200.5, 300.5), (300.25, 200.75)]];
-        assert_eq!(
-            read_with(&glyphs, "quad", CurveMode::Builtin).unwrap(),
-            expected
-        );
-        assert_eq!(
-            read_with(&glyphs, "quad_comp", CurveMode::Builtin).unwrap(),
-            expected
-        );
-    }
-
-    #[test]
-    fn builtin_starts_contours_where_editors_do() {
-        for (nodes, start) in [
-            // In the middle of a curve.
-            (
-                "(0,60,o),(40,100,o),(100,100,c),(100,0,l),(0,0,l)",
-                (0.0, 0.0),
-            ),
-            // Between a curve and a line, at the lowest point.
-            (
-                "(100,0,l),(100,60,o),(60,100,o),(0,100,c),(0,0,l),(50,-9,o),(50,-9,o),(60,-10,c)",
-                (60.0, -10.0),
-            ),
-            ("(100,0,l),(100,60,o),(60,100,o),(0,100,c)", (100.0, 0.0)),
-            // Between lines.
-            ("(100,100,l),(0,100,l),(0,0,l)", (100.0, 100.0)),
-        ] {
-            let glyphs = [glyph("icon", 0, [&closed(nodes); 3])];
-            assert_eq!(
-                read_with(&glyphs, "icon", CurveMode::Builtin).unwrap()[0][0],
-                start,
-                "{nodes}"
-            );
-        }
     }
 
     #[test]
@@ -351,14 +207,14 @@ mod tests {
         let square = closed(SQUARE);
         let triangle = closed("(0,0,l),(100,0,l),(50,50,l)");
         let icon = glyph("icon", 0, [&square, &square, &triangle]);
-        let error = read_with(&[icon], "icon", CurveMode::Fontc).unwrap_err();
+        let error = read(&[icon], "icon").unwrap_err();
         assert_eq!(
             error.to_string(),
             "the masters of 'icon' are not compatible"
         );
 
         let icon = glyph("icon", 0, ["{ ref = dot; }"; 3]);
-        let error = read_with(&[icon], "icon", CurveMode::Fontc).unwrap_err();
+        let error = read(&[icon], "icon").unwrap_err();
         assert_eq!(
             error.to_string(),
             "component 'dot' is not drawn in master 'Regular'"
@@ -387,10 +243,10 @@ mod tests {
     #[test]
     fn blends_masters() {
         let font = font(&squares(&["icon"]));
-        let outlines = Outline::read(&font, &font.glyphs["icon"], CurveMode::Fontc).unwrap();
+        let outlines = Outline::read(&font, &font.glyphs["icon"]).unwrap();
         let blend = Outline::blend(&outlines, &[(0, -0.5), (1, 0.5), (2, 1.0)]).unwrap();
         assert_eq!(blend.width, 1000.0);
-        // Rotated right by 1 in Fontc mode: node 3 is (size, size) (was index 2 before rotation).
+        // The start node moved to the front, so node 3 is (size, size).
         assert_eq!(blend.contours[0][3].pt, Point::new(450.0, 450.0));
 
         let missing = [outlines[0].clone(), None];
