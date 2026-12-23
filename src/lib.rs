@@ -17,17 +17,19 @@ pub(crate) mod glyphs_loader;
 pub(crate) mod ir_source;
 pub(crate) mod manifest;
 pub(crate) mod nam;
+mod outline;
 pub(crate) mod pipeline;
 pub(crate) mod remove_axis;
 pub(crate) mod space;
 pub(crate) mod synth;
-pub(crate) mod tt_convert;
+#[cfg(test)]
+mod testing;
 
 pub use crate::compiler::{BuiltFont, CompileOptions, Compiler, TargetInfo};
 pub use crate::error::{Error, Result};
 pub use crate::fileio::{FileProvider, StdFileProvider};
 pub use crate::nam::CodepointMap;
-pub use crate::tt_convert::CurveMode;
+pub use crate::outline::CurveMode;
 
 /// Optional custom parser for manifest or option `codepoints` files.
 pub type CodepointsLoader = dyn Fn(&std::path::Path, &dyn FileProvider) -> Result<CodepointMap>;
