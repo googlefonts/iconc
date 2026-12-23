@@ -27,9 +27,6 @@ pub(crate) struct Manifest {
     /// Other names of an icon: `alias -> icon`.
     #[serde(default)]
     pub aliases: IndexMap<String, String>,
-    /// Aliases that give their icon a codepoint but no ligature.
-    #[serde(default)]
-    pub codepoint_only_aliases: Vec<String>,
     /// Glyph filters by name, for targets to share.
     #[serde(default)]
     pub presets: IndexMap<String, GlyphFilter>,
@@ -162,6 +159,8 @@ pub(crate) struct Target {
 pub(crate) struct GlyphFilter {
     /// Icons to leave out with all their variants, and aliases to leave out.
     pub exclude_glyphs: HashSet<String>,
+    /// Aliases that give their icon a codepoint without a ligature.
+    pub codepoint_only_aliases: HashSet<String>,
     /// Variants to leave out.
     pub exclude_variants: Vec<String>,
     /// `variant -> better variant`: leave out the first where an icon has both.
