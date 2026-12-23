@@ -5,7 +5,7 @@ use fontdrasil::coords::{CoordConverter, DesignCoord, DesignLocation, UserCoord}
 use fontdrasil::types::{Axes, Axis as IrAxis, GlyphName, Tag};
 use fontir::error::Error as IrError;
 use fontir::ir::{Condition, ConditionSet, Rule as IrRule, Substitution, VariableFeature};
-use glyphs_reader::{Axis as GlyphsAxis, Font, FontMaster, InstanceType};
+use glyphs_reader::{Axis as GlyphsAxis, Font, FontMaster};
 use indexmap::IndexMap;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -70,18 +70,9 @@ pub(crate) struct ManualRuleConfig {
     pub sub: IndexMap<String, String>,
 }
 
-/// Authored or synthesized master entry referencing `pool_idx` in `MasterGlyphPool`.
+/// Authored or synthesized master entry.
 #[derive(Clone, Debug)]
 pub(crate) struct SourceLocation {
-    pub pool_idx: usize,
-    pub style_name: String,
-    pub location: DesignLocation,
-}
-
-/// Named static instance location (`fvar` named instances).
-#[derive(Clone, Debug)]
-pub(crate) struct InstanceLocation {
-    pub name: String,
     pub location: DesignLocation,
 }
 
@@ -107,7 +98,6 @@ pub(crate) struct FontSpace {
     pub elided_fallback_name: Option<String>,
     pub axes: Vec<AxisConfig>,
     pub sources: Vec<SourceLocation>,
-    pub instances: Vec<InstanceLocation>,
     pub mappings: Vec<SpaceMapping>,
     pub rules: Vec<SpaceRule>,
 }
@@ -390,27 +380,14 @@ pub(crate) fn populate_space_from_source(
     let master_order = sorted_master_order(source);
     space.sources = master_order
         .iter()
-        .enumerate()
-        .map(|(pool_idx, &src_idx)| {
+        .map(|&src_idx| {
             let master = &source.masters[src_idx];
             SourceLocation {
-                pool_idx,
-                style_name: master.name.clone(),
                 location: build_location(
                     &axis_tags,
                     master.axes_values.iter().map(|v| v.into_inner()),
                 ),
             }
-        })
-        .collect();
-
-    space.instances = source
-        .instances
-        .iter()
-        .filter(|inst| inst.type_ == InstanceType::Single && !inst.axes_values.is_empty())
-        .map(|inst| InstanceLocation {
-            name: inst.name.clone(),
-            location: build_location(&axis_tags, inst.axes_values.iter().map(|v| v.into_inner())),
         })
         .collect();
 

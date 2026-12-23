@@ -67,16 +67,7 @@ pub(crate) fn remove_axis_in_memory(space: &mut FontSpace, axis_tag: Tag) -> Res
         std::mem::take(&mut space.sources),
         axis_tag,
         is_default,
-        true,
         |s| &mut s.location,
-        removed_default_design,
-    )?;
-    space.instances = dedup_dropped_axis(
-        std::mem::take(&mut space.instances),
-        axis_tag,
-        is_default,
-        false,
-        |i| &mut i.location,
         removed_default_design,
     )?;
     Ok(())
@@ -93,7 +84,6 @@ fn dedup_dropped_axis<T>(
     items: Vec<T>,
     axis_tag: Tag,
     is_default: impl Fn(f64) -> bool,
-    require_default: bool,
     mut loc_mut: impl FnMut(&mut T) -> &mut DesignLocation,
     default_design: f64,
 ) -> Result<Vec<T>> {
@@ -119,7 +109,7 @@ fn dedup_dropped_axis<T>(
             }
         }
     }
-    if require_default && has_default.iter().any(|&ok| !ok) {
+    if has_default.iter().any(|&ok| !ok) {
         return Err(Error::InvalidConfig(format!(
             "Cannot drop axis '{axis_tag}': no master sits at default design coordinate {default_design}"
         )));
@@ -130,7 +120,7 @@ fn dedup_dropped_axis<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::space::{InstanceLocation, SourceLocation, SpaceRule};
+    use crate::space::{SourceLocation, SpaceRule};
     use fontdrasil::coords::DesignCoord;
     use fontdrasil::types::GlyphName;
 
@@ -168,39 +158,6 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_axis_deduplicates_instances_preferring_default() {
-        let fill = Tag::new(b"FILL");
-        let wght = Tag::new(b"wght");
-        let mut space = base_space();
-        space.instances = vec![
-            InstanceLocation {
-                name: "Regular Filled".into(),
-                location: loc(&[(fill, 1.0), (wght, 400.0)]),
-            },
-            InstanceLocation {
-                name: "Regular".into(),
-                location: loc(&[(fill, -0.0), (wght, 400.0)]),
-            },
-            InstanceLocation {
-                name: "Bold".into(),
-                location: loc(&[(fill, 0.0), (wght, 700.0)]),
-            },
-            InstanceLocation {
-                name: "Zero Pos".into(),
-                location: loc(&[(fill, 0.0), (wght, 0.0)]),
-            },
-            InstanceLocation {
-                name: "Zero Neg Dup".into(),
-                location: loc(&[(fill, 1.0), (wght, -0.0)]),
-            },
-        ];
-
-        remove_axis_in_memory(&mut space, fill).unwrap();
-        let names: Vec<_> = space.instances.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, vec!["Regular", "Bold", "Zero Pos"]);
-    }
-
-    #[test]
     fn test_remove_axis_deduplicates_sources_and_rejects_unknown_axis() {
         let fill = Tag::new(b"FILL");
         let wght = Tag::new(b"wght");
@@ -208,13 +165,9 @@ mod tests {
         let mut space = base_space();
         space.sources = vec![
             SourceLocation {
-                pool_idx: 0,
-                style_name: "Regular Filled".into(),
                 location: loc(&[(fill, 1.0), (wght, 400.0)]),
             },
             SourceLocation {
-                pool_idx: 1,
-                style_name: "Regular".into(),
                 location: loc(&[(fill, 0.0), (wght, 400.0)]),
             },
         ];
@@ -224,7 +177,7 @@ mod tests {
 
         remove_axis_in_memory(&mut space, fill).unwrap();
         assert_eq!(space.sources.len(), 1);
-        assert_eq!(space.sources[0].pool_idx, 1);
+        assert_eq!(space.sources[0].location, loc(&[(wght, 400.0)]));
     }
 
     #[test]
@@ -239,27 +192,13 @@ mod tests {
         let mut no_default_master = base_space();
         no_default_master.sources = vec![
             SourceLocation {
-                pool_idx: 0,
-                style_name: "Regular".into(),
                 location: loc(&[(fill, 0.0), (wght, 400.0)]),
             },
             SourceLocation {
-                pool_idx: 1,
-                style_name: "Bold Filled".into(),
                 location: loc(&[(fill, 1.0), (wght, 700.0)]),
             },
         ];
         assert!(remove_axis_in_memory(&mut no_default_master, fill).is_err());
-
-        // Named instances without a default-axis entry remain allowed (keep first in group).
-        let mut instance_only = base_space();
-        instance_only.instances = vec![InstanceLocation {
-            name: "Bold Filled".into(),
-            location: loc(&[(fill, 1.0), (wght, 700.0)]),
-        }];
-        remove_axis_in_memory(&mut instance_only, fill).unwrap();
-        assert_eq!(instance_only.instances.len(), 1);
-        assert_eq!(instance_only.instances[0].name, "Bold Filled");
     }
 
     #[test]

@@ -349,7 +349,6 @@ fn build_plan_for_manifest(
         elided_fallback_name: manifest.elided_fallback_name.clone(),
         axes: manifest.axes.clone(),
         sources: Vec::new(),
-        instances: Vec::new(),
         mappings: parse_axis_mappings(&manifest.mappings)?,
         rules: manual_rules,
     };

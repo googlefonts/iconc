@@ -11,6 +11,7 @@ use std::collections::HashSet;
 /// The design space of a source.
 #[derive(Debug)]
 pub(crate) struct DesignSpace {
+    pub axes: Axes,
     /// The masters of the source, followed by one for every mapping of the manifest.
     pub masters: Vec<Master>,
     /// Index of the master at the default location.
@@ -79,8 +80,16 @@ impl DesignSpace {
         });
         Ok(Self {
             masters: drawn.chain(derived).collect(),
+            axes: axes.clone(),
             default_master,
         })
+    }
+
+    /// Whether `location` is at the default of every axis that is not in `axes`.
+    pub(crate) fn is_on(&self, axes: &Axes, location: &DesignLocation) -> bool {
+        (self.axes.iter())
+            .filter(|axis| !axes.contains(&axis.tag))
+            .all(|axis| location.get(axis.tag) == Some(default_of(axis)))
     }
 }
 

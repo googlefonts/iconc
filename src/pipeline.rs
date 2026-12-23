@@ -5,9 +5,7 @@ use crate::error::{Error, Result};
 use crate::features::{
     AutoVariationRule, LigatureConfig, generate_ligatures_fea, generate_variation_rules,
 };
-use crate::ir_source::{
-    FontSourceBuildArgs, InMemoryFontSource, InMemoryGlyphSpec, MasterGlyphPool,
-};
+use crate::ir_source::{IconSource, InMemoryGlyphSpec, SharedSource, TargetGlyph, TargetGlyphs};
 use crate::masters::DesignSpace;
 use crate::outline::{CurveMode, Outline, has_ignored_parts};
 use crate::remove_axis::{collect_dropped_axis_orphans, remove_axis_in_memory};
@@ -54,17 +52,12 @@ pub(crate) struct BuildPlan {
     pub targets: Vec<FontTargetSpec>,
 }
 
-struct LoadedMasterPool {
-    design_space: Arc<DesignSpace>,
-    glyph_pool: Arc<MasterGlyphPool>,
-}
-
 struct CompiledJob {
     label: String,
     output_path: PathBuf,
     add_nonhinting_prep: bool,
     is_full_axis: bool,
-    ir_source: InMemoryFontSource,
+    ir_source: IconSource,
 }
 
 /// Compiles all targets in `plan` from `source` purely in memory, invoking `on_font` **on the
@@ -108,20 +101,12 @@ where
     let ir_axes = to_ir_axes(&space.axes).map_err(|e| Error::Fontc(e.to_string()))?;
     let design_space = DesignSpace::new(&source, &ir_axes, &space.mappings)?;
     source.default_master_idx = design_space.default_master;
-    let master_order: Vec<usize> = (0..source.masters.len()).collect();
     let num_authored = source.masters.len();
     let num_derived = design_space.masters.len() - num_authored;
     space.sources = design_space
         .masters
         .iter()
-        .enumerate()
-        .map(|(pool_idx, master)| SourceLocation {
-            pool_idx,
-            style_name: source
-                .masters
-                .get(pool_idx)
-                .map(|m| m.name.clone())
-                .unwrap_or_else(|| format!("Synth_{pool_idx}")),
+        .map(|master| SourceLocation {
             location: master.location.clone(),
         })
         .collect();
@@ -130,12 +115,14 @@ where
     let t_pool = Instant::now();
     let outlines = load_master_outlines(&source, &needed_glyphs, curve_mode)?;
     let glyphs_processed = outlines.len();
+    let total_glyphs = source.glyph_order.len();
     // Source glyphs take up a lot of memory, which `fontc` needs.
     source.glyphs.clear();
-    let loaded = LoadedMasterPool {
-        design_space: Arc::new(design_space),
-        glyph_pool: Arc::new(outlines),
-    };
+    let shared = Arc::new(SharedSource {
+        font: source,
+        space: design_space,
+        outlines,
+    });
     log_step(
         &t_total,
         "POOL",
@@ -144,7 +131,7 @@ where
             num_authored,
             num_derived,
             glyphs_processed,
-            source.glyph_order.len(),
+            total_glyphs,
             t_pool.elapsed().as_secs_f64(),
         ),
     );
@@ -155,12 +142,10 @@ where
         .map(|target| {
             prepare_target_job(
                 target,
-                &source,
                 &space,
                 ligatures.as_ref(),
                 &auto_rules,
-                &master_order,
-                &loaded,
+                Arc::clone(&shared),
             )
         })
         .collect::<Result<_>>()?;
@@ -173,7 +158,7 @@ where
             t_prep.elapsed().as_secs_f64(),
         ),
     );
-    drop(loaded);
+    drop(shared);
 
     execute_jobs_streaming(parallel_fonts, jobs, &t_total, on_font)
 }
@@ -200,7 +185,7 @@ fn load_master_outlines(
     font: &Font,
     needed_glyphs: &[bool],
     curve_mode: CurveMode,
-) -> Result<MasterGlyphPool> {
+) -> Result<HashMap<usize, Vec<Option<Outline>>>> {
     let drawings: Vec<usize> = needed_glyphs
         .iter()
         .enumerate()
@@ -232,12 +217,10 @@ fn load_master_outlines(
 
 fn prepare_target_job(
     target: FontTargetSpec,
-    source: &Font,
     base_space: &FontSpace,
     ligatures: Option<&LigatureConfig>,
     auto_rules: &[AutoVariationRule],
-    master_order: &[usize],
-    loaded: &LoadedMasterPool,
+    shared: Arc<SharedSource>,
 ) -> Result<CompiledJob> {
     let FontTargetSpec {
         label,
@@ -343,23 +326,33 @@ fn prepare_target_job(
 
     validate_surviving_rule_axes(&target_space.rules, &target_space.axes)?;
 
-    let ir_source = InMemoryFontSource::try_new(FontSourceBuildArgs {
-        source,
-        diag_path: &output_path,
-        family_name_override: family_name.as_deref(),
-        space: &target_space,
-        design_space: Arc::clone(&loaded.design_space),
-        master_order,
-        total_masters: loaded.design_space.masters.len(),
-        glyph_pool: Arc::clone(&loaded.glyph_pool),
-        glyph_specs: glyphs,
-        fea_content: features_fea,
-    })?;
+    let target_glyphs: TargetGlyphs = glyphs
+        .into_iter()
+        .filter(|spec| spec.export)
+        .map(|spec| {
+            (
+                spec.glyph_name,
+                TargetGlyph {
+                    source: spec.orig_glyph_idx,
+                    codepoints: spec.codepoints.into_iter().collect(),
+                },
+            )
+        })
+        .collect();
+
+    let ir_source = IconSource::new(
+        shared,
+        &target_space,
+        family_name.as_deref(),
+        target_glyphs,
+        features_fea,
+    )
+    .map_err(|err| Error::Fontc(format!("{}: {err}", output_path.display())))?;
 
     Ok(CompiledJob {
         label,
         output_path,
-        add_nonhinting_prep: !crate::ir_source::metadata::has_effective_gasp(source),
+        add_nonhinting_prep: ir_source.is_unhinted(),
         is_full_axis,
         ir_source,
     })
