@@ -1,287 +1,220 @@
-//! High-level multi-target variable icon font [`Compiler`] API.
+//! Library entry point.
 
-use crate::CodepointsLoader;
-use crate::codepoints::{CodepointMap, parse_nam};
-use crate::error::{Error, Result};
-use crate::files::{Files, at};
-use crate::manifest::Manifest;
-use crate::outline::CurveMode;
-use crate::pipeline;
+use crate::codepoints::{CodepointMap, CodepointsParser, parse_nam};
+use crate::files::Files;
+use crate::ir_source::{IconSource, SharedSource};
+use crate::manifest::{Manifest, Target};
+use crate::masters::DesignSpace;
+use crate::outline::{CurveMode, Outline, has_ignored_parts};
+use crate::target::TargetPlan;
+use crate::{Error, Result};
+use fontdrasil::types::Tag;
 use fontdrasil::util::component_cycles;
 use glyphs_reader::{FileReader, Font, StdFileReader};
+use rayon::ThreadPoolBuilder;
+use rayon::prelude::*;
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use write_fonts::FontBuilder;
+use write_fonts::read::FontRef;
 
-/// One compiled `.ttf` font held in memory.
+/// `fontc` uses all cores for most of a font. A second font fills the gaps; more only take memory.
+const PARALLEL_FONTS: usize = 2;
+
+/// `PUSHW 511, SCANCTRL, PUSHB 4, SCANTYPE`: keeps thin strokes from breaking up at small sizes.
+/// Same as `gftools fix-nonhinting`.
+const UNHINTED_PREP: [u8; 7] = [0xB8, 0x01, 0xFF, 0x85, 0xB0, 0x04, 0x8D];
+
+/// Builds the fonts described by JSON manifests.
+///
+/// ```no_run
+/// # fn main() -> iconc::Result<()> {
+/// let compiler = iconc::Compiler {
+///     manifests: vec!["icons.json".into()],
+///     ..Default::default()
+/// };
+/// for font in compiler.compile()? {
+///     println!("{}: {} bytes", font.output.display(), font.bytes.len());
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub struct Compiler<'a> {
+    /// Manifests to build. Empty returns an empty list.
+    pub manifests: Vec<PathBuf>,
+    /// Names of the targets to build, or empty for all.
+    pub targets: Vec<String>,
+    /// Glyphs source to use instead of the one in the manifest.
+    pub source: Option<PathBuf>,
+    /// Codepoints to use instead of the file in the manifest.
+    pub codepoints: Option<CodepointMap>,
+    pub curve_mode: CurveMode,
+    /// Reads the manifests and everything they refer to.
+    pub files: &'a (dyn FileReader + Sync),
+    /// Parses the codepoints files of the manifests.
+    pub parse_codepoints: &'a CodepointsParser,
+}
+
+impl Default for Compiler<'_> {
+    fn default() -> Self {
+        Self {
+            manifests: Vec::new(),
+            targets: Vec::new(),
+            source: None,
+            codepoints: None,
+            curve_mode: CurveMode::default(),
+            files: &StdFileReader,
+            parse_codepoints: &parse_nam,
+        }
+    }
+}
+
+/// A target of a manifest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetInfo {
+    pub name: String,
+    /// Font file, relative to the output directory.
+    pub output: PathBuf,
+}
+
+/// A font that was built.
 #[derive(Clone, Debug)]
 pub struct BuiltFont {
-    pub label: String,
-    pub output_path: PathBuf,
+    /// Font file, relative to the output directory.
+    pub output: PathBuf,
     pub bytes: Vec<u8>,
 }
 
-/// Summary metadata for one declared target in a JSON manifest (returned by
-/// [`Compiler::list_targets`]).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TargetInfo {
-    pub id: String,
-    pub output: PathBuf,
-    pub source: PathBuf,
-}
-
-/// Runtime overrides applied by [`Compiler`] when compiling unified JSON source manifests.
-#[derive(Clone, Debug)]
-pub struct CompileOptions {
-    /// Optional target ID filter; empty builds every target declared in the input manifest(s).
-    pub targets: Vec<String>,
-    /// Optional override for the `.glyphspackage` (or `.glyphs`) source path (single manifest only).
-    pub source: Option<PathBuf>,
-    /// Optional override for the codepoints file path.
-    pub codepoints_path: Option<PathBuf>,
-    /// Optional in-memory codepoints map override (takes precedence over `codepoints_path` and
-    /// manifest `codepoints`).
-    pub codepoints: Option<Arc<CodepointMap>>,
-    /// Cubic-to-quadratic curve conversion strategy (default: [`CurveMode::Fontc`]).
-    pub curve_mode: CurveMode,
-    /// Max targets compiled concurrently per source (defaults to CPU count clamped to `1..=4`).
-    pub parallel_fonts: usize,
-}
-
-impl Default for CompileOptions {
-    fn default() -> Self {
-        let parallel_fonts = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 4))
-            .unwrap_or(3);
-        Self {
-            targets: Vec::new(),
-            source: None,
-            codepoints_path: None,
-            codepoints: None,
-            curve_mode: CurveMode::default(),
-            parallel_fonts,
-        }
-    }
-}
-
-/// High-level compiler for one or more unified JSON source manifests.
-///
-/// Each manifest groups all output variable fonts sharing a single `.glyphspackage` source so
-/// the source is loaded once.
-pub struct Compiler<'a> {
-    inputs: Vec<PathBuf>,
-    options: CompileOptions,
-    files: &'a (dyn FileReader + Sync),
-    codepoints_loader: Option<&'a CodepointsLoader>,
-}
-
-impl<'a> Compiler<'a> {
-    /// Creates a compiler for `inputs` using [`StdFileReader`] and default [`CompileOptions`].
-    pub fn new(inputs: impl IntoIterator<Item = PathBuf>) -> Self {
-        Self {
-            inputs: inputs.into_iter().collect(),
-            options: CompileOptions::default(),
-            files: &StdFileReader,
-            codepoints_loader: None,
-        }
-    }
-
-    /// Applies runtime overrides (`targets`, `source`, `codepoints`, `curve_mode`, etc.).
-    pub fn with_options(self, options: CompileOptions) -> Self {
-        Self { options, ..self }
-    }
-
-    /// Overrides the file reader (e.g. a virtual or remote filesystem).
-    pub fn with_file_provider(self, files: &'a (dyn FileReader + Sync)) -> Self {
-        Self { files, ..self }
-    }
-
-    /// Overrides the parser used for manifest or [`CompileOptions::codepoints_path`] files
-    /// (defaults to [`parse_nam`]).
-    pub fn with_codepoints_loader(self, loader: &'a CodepointsLoader) -> Self {
-        Self {
-            codepoints_loader: Some(loader),
-            ..self
-        }
-    }
-
-    /// Lists all targets declared across the input manifest(s) without loading any font sources.
+impl Compiler<'_> {
+    /// Lists the targets to build, without reading their sources.
+    ///
+    /// # Errors
+    /// Fails if a manifest cannot be read or is invalid, or if a target does not exist.
     pub fn list_targets(&self) -> Result<Vec<TargetInfo>> {
-        let manifests = self.load_manifests()?;
-        Ok(manifests
-            .iter()
-            .flat_map(|manifest| {
-                let source_path = self.options.source.as_deref().unwrap_or(&manifest.source);
-                manifest.targets.iter().map(move |(id, target)| TargetInfo {
-                    id: id.clone(),
-                    output: target.output.clone(),
-                    source: source_path.to_path_buf(),
-                })
+        Ok((self.load_manifests()?.into_iter())
+            .flat_map(|manifest| manifest.targets)
+            .map(|(name, target)| TargetInfo {
+                name,
+                output: target.output,
             })
             .collect())
     }
 
-    /// Compiles selected targets purely in memory, streaming each [`BuiltFont`] (with relative
-    /// `output_path`) to `on_font` on the calling thread with zero disk writes.
-    pub fn compile_streaming<F>(&self, on_font: F) -> Result<()>
-    where
-        F: FnMut(BuiltFont) -> Result<()>,
-    {
-        self.compile_impl(None, on_font)
-    }
-
-    /// Compiles selected targets purely in memory and returns the resulting [`BuiltFont`]s sorted
-    /// by `output_path`.
+    /// Builds the targets in memory.
+    ///
+    /// # Errors
+    /// Fails if any target cannot be built.
     pub fn compile(&self) -> Result<Vec<BuiltFont>> {
-        let mut built = Vec::new();
-        self.compile_streaming(|font| {
-            built.push(font);
-            Ok(())
-        })?;
-        built.sort_by(|a, b| a.output_path.cmp(&b.output_path));
-        Ok(built)
-    }
-
-    /// Compiles selected targets and writes each `.ttf` under `output_dir`, returning the written
-    /// output paths sorted ascending.
-    pub fn compile_to_dir(&self, output_dir: &Path) -> Result<Vec<PathBuf>> {
-        if is_blank_path(output_dir) {
-            return Err(Error::InvalidConfig(
-                "Output directory must not be empty".into(),
-            ));
+        let pool = (ThreadPoolBuilder::new().num_threads(PARALLEL_FONTS).build())
+            .map_err(io::Error::other)?;
+        let mut fonts = Vec::new();
+        for manifest in self.load_manifests()? {
+            let sources = self.load_sources(&manifest)?;
+            let targets: Vec<_> = manifest.targets.values().zip(sources).collect();
+            let build = || {
+                (targets.into_par_iter())
+                    .map(|(target, source)| build_font(target, source))
+                    .collect::<Result<Vec<_>>>()
+            };
+            fonts.extend(pool.install(build)?);
         }
-        let mut written = Vec::new();
-        self.compile_impl(Some(output_dir), |font| {
-            if let Some(parent) = font.output_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent).map_err(at(parent))?;
-            }
-            std::fs::write(&font.output_path, &font.bytes).map_err(at(&font.output_path))?;
-            written.push(font.output_path);
-            Ok(())
-        })?;
-        written.sort();
-        Ok(written)
+        Ok(fonts)
     }
 
+    /// Loads the manifests that have targets to build, with only these targets.
     fn load_manifests(&self) -> Result<Vec<Manifest>> {
-        if self.inputs.is_empty() {
-            return Err(Error::InvalidConfig(
-                "No manifest config files provided".into(),
-            ));
+        let mut manifests = (self.manifests.iter())
+            .map(|path| Manifest::load(path, &Files(self.files)))
+            .collect::<Result<Vec<_>>>()?;
+        let names: Vec<&String> = manifests.iter().flat_map(|m| m.targets.keys()).collect();
+        if let Some(unknown) = self.targets.iter().find(|name| !names.contains(name)) {
+            return Err(Error::InvalidConfig(format!(
+                "unknown target '{unknown}', expected one of {names:?}"
+            )));
         }
-        let manifests: Vec<Manifest> = self
-            .inputs
-            .iter()
-            .map(|p| Manifest::load(p, &Files(self.files)))
-            .collect::<Result<_>>()?;
-        if let Some(src) = self.options.source.as_deref()
-            && is_blank_path(src)
-        {
-            return Err(Error::InvalidConfig(
-                "--source override path must not be empty".into(),
-            ));
+        if !self.targets.is_empty() {
+            for manifest in &mut manifests {
+                manifest
+                    .targets
+                    .retain(|name, _| self.targets.contains(name));
+            }
+            manifests.retain(|manifest| !manifest.targets.is_empty());
         }
-        if let Some(cp) = self.options.codepoints_path.as_deref()
-            && is_blank_path(cp)
-        {
-            return Err(Error::InvalidConfig(
-                "--codepoints override path must not be empty".into(),
-            ));
+
+        let mut outputs = HashSet::new();
+        for target in manifests.iter().flat_map(|m| m.targets.values()) {
+            if !outputs.insert(&target.output) {
+                return Err(Error::InvalidConfig(format!(
+                    "more than one target writes {}",
+                    target.output.display()
+                )));
+            }
         }
-        if self.options.source.is_some() && manifests.len() > 1 {
-            return Err(Error::InvalidConfig(
-                "--source override cannot be used with multiple source manifests".into(),
-            ));
+        if let Some(source) = &self.source {
+            let [manifest] = manifests.as_mut_slice() else {
+                return Err(Error::InvalidConfig(
+                    "another source can only be used with targets of one manifest".to_owned(),
+                ));
+            };
+            manifest.source.clone_from(source);
         }
         Ok(manifests)
     }
 
-    fn load_codepoints_file(&self, path: &Path) -> Result<CodepointMap> {
-        match self.codepoints_loader {
-            Some(load) => load(path, self.files),
-            None => parse_nam(&Files(self.files).read_to_string(path)?, path),
-        }
-    }
+    /// Reads the source of a manifest and prepares a font source for each target.
+    fn load_sources(&self, manifest: &Manifest) -> Result<Vec<IconSource>> {
+        let mut font = load_font(&manifest.source, &Files(self.files))?;
+        let space = DesignSpace::new(&font, manifest)?;
+        font.default_master_idx = space.default_master;
 
-    fn compile_impl<O>(&self, output_dir: Option<&Path>, mut on_font: O) -> Result<()>
-    where
-        O: FnMut(BuiltFont) -> Result<()>,
-    {
-        let mut manifests = self.load_manifests()?;
-        let selected: Option<HashSet<String>> = if self.options.targets.is_empty() {
-            None
-        } else {
-            let mut all_id_set: HashSet<&str> = HashSet::new();
-            let mut all_ids: Vec<&str> = Vec::new();
-            for id in manifests
-                .iter()
-                .flat_map(|m| m.targets.keys().map(String::as_str))
-            {
-                if all_id_set.insert(id) {
-                    all_ids.push(id);
-                }
+        let codepoints = match (&self.codepoints, &manifest.codepoints) {
+            (Some(codepoints), _) => Cow::Borrowed(codepoints),
+            (None, Some(path)) => {
+                let text = Files(self.files).read_to_string(path)?;
+                Cow::Owned((self.parse_codepoints)(&text, path)?)
             }
-            if let Some(unknown) = self
-                .options
-                .targets
-                .iter()
-                .find(|req| !all_id_set.contains(req.as_str()))
-            {
-                return Err(Error::InvalidConfig(format!(
-                    "Unknown target '{unknown}'. Available targets: {}",
-                    all_ids.join(", ")
-                )));
-            }
-            Some(self.options.targets.iter().cloned().collect())
+            (None, None) => Cow::default(),
         };
-        if let Some(selected) = selected.as_ref() {
-            for manifest in &mut manifests {
-                manifest.targets.retain(|id, _| selected.contains(id));
-            }
-            manifests.retain(|manifest| !manifest.targets.is_empty());
+        let plans: Vec<_> = (manifest.targets.values())
+            .map(|target| TargetPlan::new(&font, &space, manifest, target, &codepoints))
+            .collect();
+        let drawings: HashSet<usize> = (plans.iter())
+            .flat_map(|plan| plan.glyphs.values().map(|glyph| glyph.source))
+            .collect();
+        let mut ignored: Vec<_> = (drawings.iter())
+            .map(|&i| &font.glyphs[&font.glyph_order[i]])
+            .filter(|glyph| has_ignored_parts(glyph))
+            .map(|glyph| glyph.name.as_str())
+            .collect();
+        if !ignored.is_empty() {
+            ignored.sort_unstable();
+            log::warn!("open paths and alternate layers are left out: {ignored:?}");
         }
-        validate_unique_outputs(&manifests)?;
+        let curve_mode = self.curve_mode;
+        let outlines = (drawings.into_par_iter())
+            .map(|i| {
+                let glyph = &font.glyphs[&font.glyph_order[i]];
+                Ok((i, Outline::read(&font, glyph, curve_mode)?))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
+        // They take up a lot of memory, which `fontc` needs.
+        font.glyphs.clear();
 
-        let shared_override_codepoints = match (
-            self.options.codepoints.as_ref(),
-            self.options.codepoints_path.as_deref(),
-        ) {
-            (None, Some(path)) => Some(self.load_codepoints_file(path)?),
-            _ => None,
-        };
-        let override_codepoints = self
-            .options
-            .codepoints
-            .as_deref()
-            .or(shared_override_codepoints.as_ref());
-
-        for manifest in &manifests {
-            let source_path = self.options.source.as_deref().unwrap_or(&manifest.source);
-            let source = load_font(source_path, &Files(self.files))?;
-            let codepoints = match (override_codepoints, manifest.codepoints.as_deref()) {
-                (Some(cp), _) => Cow::Borrowed(cp),
-                (None, Some(path)) => Cow::Owned(self.load_codepoints_file(path)?),
-                (None, None) => Cow::default(),
-            };
-            pipeline::compile_plan_streaming(
-                source,
-                manifest,
-                &codepoints,
-                output_dir,
-                self.options.parallel_fonts,
-                self.options.curve_mode,
-                &mut on_font,
-            )?;
-        }
-        Ok(())
+        let shared = Arc::new(SharedSource {
+            font,
+            space,
+            outlines,
+        });
+        (manifest.targets.values().zip(plans))
+            .map(|(target, plan)| {
+                IconSource::new(Arc::clone(&shared), manifest, target, plan)
+                    .map_err(|e| fontc_error(target, &e.into()))
+            })
+            .collect()
     }
-}
-
-fn is_blank_path(path: &Path) -> bool {
-    path.to_str().is_some_and(|s| s.trim().is_empty())
 }
 
 fn load_font(path: &Path, files: &Files) -> Result<Font> {
@@ -297,18 +230,346 @@ fn load_font(path: &Path, files: &Files) -> Result<Font> {
     Ok(font)
 }
 
-fn validate_unique_outputs(manifests: &[Manifest]) -> Result<()> {
-    let mut seen: HashSet<&Path> = HashSet::new();
-    let dup = manifests
-        .iter()
-        .flat_map(|m| m.targets.values())
-        .map(|t| t.output.as_path())
-        .find(|&out| !seen.insert(out));
-    if let Some(dup) = dup {
-        return Err(Error::InvalidConfig(format!(
-            "Duplicate output path '{}' across selected targets",
-            dup.display()
-        )));
+fn build_font(target: &Target, source: IconSource) -> Result<BuiltFont> {
+    let is_unhinted = source.is_unhinted();
+    let mut bytes = fontc::generate_font(Box::new(source), fontc::Options::default())
+        .map_err(|e| fontc_error(target, &e))?;
+    if is_unhinted {
+        let font = FontRef::new(&bytes).map_err(|e| Error::Fontc(e.to_string()))?;
+        bytes = FontBuilder::new()
+            .add_raw(Tag::new(b"prep"), &UNHINTED_PREP)
+            .copy_missing_tables(font)
+            .build();
     }
-    Ok(())
+    Ok(BuiltFont {
+        output: target.output.clone(),
+        bytes,
+    })
+}
+
+fn fontc_error(target: &Target, error: &fontc::Error) -> Error {
+    Error::Fontc(format!(
+        "{}: {}",
+        target.output.display(),
+        error.display_with_causes()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{Memory, glyph, manifest_json, source, squares};
+    use serde_json::{Value, json};
+    use skrifa::instance::Size;
+    use skrifa::outline::{DrawSettings, OutlinePen};
+    use skrifa::raw::TableProvider;
+    use skrifa::raw::tables::stat::{AxisValue, AxisValueTableFlags};
+    use skrifa::string::StringId;
+    use skrifa::{FontRef, MetadataProvider};
+
+    const HOME: char = '\u{E88A}';
+
+    fn files(changes: Value) -> Memory {
+        let glyphs = squares(&["h=h", "o=o", "m=m", "e=e", "home=\u{E88A}", "home.fill"]);
+        Memory::new([
+            ("icons.json", manifest_json(changes).to_string()),
+            ("Icons.glyphs", source(&glyphs)),
+        ])
+    }
+
+    fn compiler(files: &Memory) -> Compiler<'_> {
+        Compiler {
+            manifests: vec!["icons.json".into()],
+            files,
+            ..Compiler::default()
+        }
+    }
+
+    fn build(changes: Value) -> Vec<BuiltFont> {
+        compiler(&files(changes)).compile().unwrap()
+    }
+
+    fn name(font: &FontRef, id: StringId) -> String {
+        font.localized_strings(id)
+            .english_or_first()
+            .unwrap()
+            .to_string()
+    }
+
+    /// The size of the square that is drawn for a character.
+    fn size(font: &FontRef, character: char, location: &[(&str, f32)]) -> f32 {
+        struct Pen(f32);
+        impl OutlinePen for Pen {
+            fn move_to(&mut self, x: f32, _: f32) {
+                self.0 = self.0.max(x);
+            }
+            fn line_to(&mut self, x: f32, _: f32) {
+                self.0 = self.0.max(x);
+            }
+            fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+            fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+            fn close(&mut self) {}
+        }
+        let glyph = font
+            .outline_glyphs()
+            .get(font.charmap().map(character).unwrap())
+            .unwrap();
+        let location = font.axes().location(location);
+        let mut pen = Pen(0.0);
+        glyph
+            .draw(
+                DrawSettings::unhinted(Size::unscaled(), &location),
+                &mut pen,
+            )
+            .unwrap();
+        pen.0
+    }
+
+    #[test]
+    fn builds_variable_fonts() {
+        let fonts = build(json!({
+            "mappings": {
+                "Bold Filled": { "in": { "FILL": 100, "wght": 700 }, "out": { "FILL": 50 } },
+            },
+            "rules": { "auto": [{ "if": { "FILL": [0.99, null] }, "variant": "fill" }] },
+        }));
+        assert_eq!(fonts.len(), 1);
+        assert_eq!(fonts[0].output, Path::new("Icons.ttf"));
+
+        let font = FontRef::new(&fonts[0].bytes).unwrap();
+        for (location, expected) in [
+            (vec![], 100.0),
+            (vec![("wght", 700.0)], 200.0),
+            (vec![("wght", 550.0)], 150.0),
+            (vec![("FILL", 1.0)], 400.0),
+            // Without the mapping, this is 500.
+            (vec![("FILL", 1.0), ("wght", 700.0)], 350.0),
+        ] {
+            assert_eq!(size(&font, HOME, &location), expected, "{location:?}");
+        }
+
+        let features = font
+            .gsub()
+            .unwrap()
+            .feature_list()
+            .unwrap()
+            .feature_records();
+        for tag in ["rclt", "rlig"] {
+            assert!(
+                features.iter().any(|feature| feature.feature_tag() == tag),
+                "no {tag}"
+            );
+        }
+        for tag in [b"gasp", b"prep"] {
+            assert!(font.table_data(Tag::new(tag)).is_some(), "no {tag:?}");
+        }
+
+        let labels = font
+            .stat()
+            .unwrap()
+            .offset_to_axis_values()
+            .unwrap()
+            .unwrap();
+        let labels = labels
+            .axis_values()
+            .iter()
+            .map(|label| match label.unwrap() {
+                AxisValue::Format1(label) => (label.value().to_f64(), label.flags(), None),
+                AxisValue::Format3(label) => {
+                    let linked = label.linked_value().to_f64();
+                    (label.value().to_f64(), label.flags(), Some(linked))
+                }
+                _ => panic!("unexpected format"),
+            });
+        assert_eq!(
+            labels.collect::<Vec<_>>(),
+            [
+                (
+                    400.0,
+                    AxisValueTableFlags::ELIDABLE_AXIS_VALUE_NAME,
+                    Some(700.0)
+                ),
+                (700.0, AxisValueTableFlags::empty(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_targets_with_other_names_and_fewer_axes() {
+        let fonts = build(json!({
+            "rules": { "auto": [{ "if": { "FILL": [0.99, null] }, "variant": "fill" }] },
+            "targets": {
+                "static": { "output": "Static.ttf", "drop_axes": ["FILL", "wght"] },
+                "wght": { "output": "a/Wght.ttf", "drop_axes": ["FILL"], "family_name": "Weights" },
+            },
+        }));
+        let outputs: Vec<&Path> = fonts.iter().map(|font| font.output.as_path()).collect();
+        assert_eq!(outputs, [Path::new("Static.ttf"), Path::new("a/Wght.ttf")]);
+        let [r#static, wght] = [0, 1].map(|i| FontRef::new(&fonts[i].bytes).unwrap());
+
+        let axes = |font: &FontRef| {
+            font.axes()
+                .iter()
+                .map(|a| a.tag().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(axes(&wght), ["wght"]);
+        assert!(axes(&r#static).is_empty());
+        assert_eq!(size(&wght, HOME, &[("wght", 700.0)]), 200.0);
+        assert_eq!(size(&r#static, HOME, &[]), 100.0);
+        // `home.fill` was automatically pruned when `FILL` was dropped.
+        assert!(
+            wght.glyph_names()
+                .iter()
+                .all(|(_, name)| name != "home.fill")
+        );
+
+        let names = |font: &FontRef| {
+            [StringId::FAMILY_NAME, StringId::POSTSCRIPT_NAME].map(|id| name(font, id))
+        };
+        assert_eq!(names(&wght), ["Weights", "Weights-Regular"]);
+        assert_eq!(names(&r#static), ["Test Icons", "TestIcons"]);
+
+        // Not the ones that are out of range, on the other axis, or not exported.
+        let instances = wght.named_instances().iter();
+        let instances: Vec<_> = instances
+            .map(|i| name(&wght, i.subfamily_name_id()))
+            .collect();
+        assert_eq!(instances, ["Regular", "Bold"]);
+    }
+
+    #[test]
+    fn replaces_family_names_and_ignores_vertical_metrics() {
+        let entry = |text| format!("{{ name = \"Name Table Entry\"; value = \"{text}\"; }}");
+        let entries = [entry("1; Other"), entry("19; Sample")].join(", ");
+        let ascender = |id, value| {
+            let parameters = format!("({{ name = vheaVertAscender; value = {value}; }})");
+            let id = format!("id = {id};");
+            (id.clone(), format!("customParameters = {parameters}; {id}"))
+        };
+        let family = "familyName =".to_owned();
+        let mut text = source(&squares(&["home"]));
+        for (old, new) in [
+            (
+                family.clone(),
+                format!("customParameters = ({entries}); {family}"),
+            ),
+            ascender("regular", 500),
+            ascender("bold", 700),
+        ] {
+            text = text.replace(&old, &new);
+        }
+        let manifest = json!({
+            "targets": { "icons": { "output": "Icons.ttf", "family_name": "New" } },
+        });
+        let files = Memory::new([
+            ("icons.json", manifest_json(manifest).to_string()),
+            ("Icons.glyphs", text),
+        ]);
+        let font = compiler(&files).compile().unwrap().remove(0);
+        let font = FontRef::new(&font.bytes).unwrap();
+        assert_eq!(name(&font, StringId::FAMILY_NAME), "New");
+        assert_eq!(name(&font, StringId::SAMPLE_TEXT), "Sample");
+        assert!(font.mvar().is_err());
+    }
+
+    #[test]
+    fn uses_the_master_at_the_axis_defaults() {
+        let fonts = build(json!({ "axes": {
+            "FILL": { "min": 0, "default": 0, "max": 1, "map": [[0, 0], [1, 100]] },
+            "wght": { "min": 400, "default": 700, "max": 700 },
+        } }));
+        let font = FontRef::new(&fonts[0].bytes).unwrap();
+        assert_eq!(size(&font, HOME, &[]), 200.0);
+        assert_eq!(name(&font, StringId::SUBFAMILY_NAME), "Bold");
+    }
+
+    #[test]
+    fn orders_glyphs_like_the_source() {
+        let glyphs = ["b", "home", "a", "new.round", "home.round", "latest.round"];
+        let manifest = json!({ "targets": {
+            "icons": { "output": "Icons.ttf", "glyphs": { "promote_variants": ["round"] } },
+        } });
+        let files = Memory::new([
+            ("icons.json", manifest_json(manifest).to_string()),
+            ("Icons.glyphs", source(&squares(&glyphs))),
+        ]);
+        let font = compiler(&files).compile().unwrap().remove(0);
+        let names = FontRef::new(&font.bytes).unwrap().glyph_names();
+        let names: Vec<String> = names.iter().map(|(_, name)| name.to_string()).collect();
+        assert_eq!(names, [".notdef", "b", "home", "a", "latest", "new"]);
+    }
+
+    #[test]
+    fn reads_codepoints() {
+        let manifest = json!({ "codepoints": "../lib/icons.nam", "source": "Icons.glyphs" });
+        let files = Memory::new([
+            ("fonts/icons.json", manifest_json(manifest).to_string()),
+            ("fonts/Icons.glyphs", source(&squares(&["home"]))),
+            ("lib/icons.nam", "0xE001 home".to_owned()),
+        ]);
+        let mut compiler = compiler(&files);
+        compiler.manifests = vec!["fonts/icons.json".into()];
+        let codepoints = |compiler: &Compiler| -> Vec<u32> {
+            let font = &compiler.compile().unwrap()[0];
+            FontRef::new(&font.bytes)
+                .unwrap()
+                .charmap()
+                .mappings()
+                .map(|(c, _)| c)
+                .collect()
+        };
+        assert_eq!(codepoints(&compiler), [0xE001]);
+
+        compiler.codepoints = Some([("home".to_owned(), vec!['\u{E002}'])].into());
+        assert_eq!(codepoints(&compiler), [0xE002]);
+
+        compiler.codepoints = None;
+        compiler.parse_codepoints = &|_, path| Err(Error::InvalidConfig(format!("bad {path:?}")));
+        let error = compiler.compile().unwrap_err();
+        assert_eq!(error.to_string(), "bad \"lib/icons.nam\"");
+    }
+
+    #[test]
+    fn selects_targets() {
+        let files = files(json!({
+            "targets": { "a": { "output": "A.ttf" }, "b": { "output": "B.ttf" } },
+        }));
+        let mut compiler = compiler(&files);
+        let names = |compiler: &Compiler| -> Vec<String> {
+            let targets = compiler.list_targets().unwrap();
+            targets.into_iter().map(|target| target.name).collect()
+        };
+        assert_eq!(names(&compiler), ["a", "b"]);
+        compiler.targets = vec!["b".to_owned()];
+        assert_eq!(names(&compiler), ["b"]);
+        compiler.targets = vec!["c".to_owned()];
+        assert_eq!(
+            compiler.compile().unwrap_err().to_string(),
+            "unknown target 'c', expected one of [\"a\", \"b\"]"
+        );
+    }
+
+    #[test]
+    fn reports_what_is_wrong() {
+        let files = files(json!({}));
+        let error = |compiler: Compiler| compiler.compile().unwrap_err().to_string();
+        let mut twice = compiler(&files);
+        twice.manifests.push("icons.json".into());
+        assert_eq!(error(twice), "more than one target writes Icons.ttf");
+
+        let mut missing = compiler(&files);
+        missing.source = Some("Other.glyphs".into());
+        assert_eq!(error(missing), "Other.glyphs: entity not found");
+
+        let endless = [
+            glyph("a", 0, ["{ ref = b; }"; 3]),
+            glyph("b", 0, ["{ ref = a; }"; 3]),
+        ];
+        let files = Memory::new([
+            ("icons.json", manifest_json(json!({})).to_string()),
+            ("Icons.glyphs", source(&endless)),
+        ]);
+        assert_eq!(error(compiler(&files)), "'a' is a component of itself");
+    }
 }
