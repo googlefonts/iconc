@@ -70,7 +70,7 @@ pub(crate) fn execute_schedule_for_masters(
     scratch: &mut SynthScratch,
 ) -> Result<Vec<ir::GlyphInstance>> {
     if masters.len() != plan.authored_locs.len() {
-        return Err(Error::Synth(format!(
+        return Err(Error::InvalidSource(format!(
             "Master count mismatch in glyph '{glyph_name}': expected {}, got {}",
             plan.authored_locs.len(),
             masters.len(),
@@ -102,7 +102,7 @@ pub(crate) fn execute_schedule_for_masters(
         .and_then(Option::as_ref)
         .or_else(|| present_masters.first().copied())
     else {
-        return Err(Error::Synth(format!(
+        return Err(Error::InvalidSource(format!(
             "No authored masters found for '{glyph_name}'"
         )));
     };
@@ -165,7 +165,9 @@ fn compile_weights(
     target_locs: &[NormalizedLocation],
 ) -> Result<Vec<Vec<(usize, f64)>>> {
     if source_locs.is_empty() {
-        return Err(Error::Synth("No source master locations provided".into()));
+        return Err(Error::InvalidSource(
+            "No source master locations provided".into(),
+        ));
     }
 
     let mut seen_refs: HashSet<&NormalizedLocation> = HashSet::with_capacity(source_locs.len());
@@ -196,7 +198,9 @@ fn compile_weights(
         .collect();
     let basis_deltas = model
         .deltas_with_rounding(&basis, RoundingBehaviour::None)
-        .map_err(|e| Error::Synth(format!("VariationModel delta computation failed: {e}")))?;
+        .map_err(|e| {
+            Error::InvalidSource(format!("VariationModel delta computation failed: {e}"))
+        })?;
 
     Ok(target_locs
         .iter()
@@ -274,7 +278,7 @@ fn append_glyph_interpolation_values(
     values: &mut Vec<f64>,
 ) -> Result<()> {
     if inst.contours.len() != template.contours.len() {
-        return Err(Error::Synth(format!(
+        return Err(Error::InvalidSource(format!(
             "Incompatible contour count in '{glyph_name}': {} vs {}",
             inst.contours.len(),
             template.contours.len(),
@@ -283,13 +287,13 @@ fn append_glyph_interpolation_values(
     for (contour, template_contour) in inst.contours.iter().zip(&template.contours) {
         let (elements, template_elements) = (contour.elements(), template_contour.elements());
         if elements.len() != template_elements.len() {
-            return Err(Error::Synth(format!(
+            return Err(Error::InvalidSource(format!(
                 "Incompatible contour segments in '{glyph_name}'"
             )));
         }
         for (&el, template_el) in elements.iter().zip(template_elements) {
             if std::mem::discriminant(&el) != std::mem::discriminant(template_el) {
-                return Err(Error::Synth(format!(
+                return Err(Error::InvalidSource(format!(
                     "Incompatible contour segments in '{glyph_name}'"
                 )));
             }
@@ -344,13 +348,13 @@ fn rebuild_glyph_instance(
 
     let width = cursor
         .next()
-        .ok_or_else(|| Error::Synth("Insufficient interpolation values".into()))?
+        .ok_or_else(|| Error::InvalidSource("Insufficient interpolation values".into()))?
         + 0.0;
     let height = if interp_height {
         Some(
             cursor
                 .next()
-                .ok_or_else(|| Error::Synth("Insufficient interpolation values".into()))?
+                .ok_or_else(|| Error::InvalidSource("Insufficient interpolation values".into()))?
                 + 0.0,
         )
     } else {
@@ -360,14 +364,16 @@ fn rebuild_glyph_instance(
         Some(
             cursor
                 .next()
-                .ok_or_else(|| Error::Synth("Insufficient interpolation values".into()))?
+                .ok_or_else(|| Error::InvalidSource("Insufficient interpolation values".into()))?
                 + 0.0,
         )
     } else {
         template.vertical_origin
     };
     if cursor.next().is_some() {
-        return Err(Error::Synth("Unconsumed interpolation values".into()));
+        return Err(Error::InvalidSource(
+            "Unconsumed interpolation values".into(),
+        ));
     }
 
     Ok(ir::GlyphInstance {
@@ -381,7 +387,9 @@ fn rebuild_glyph_instance(
 
 fn next_point(cursor: &mut impl Iterator<Item = f64>) -> Result<Point> {
     let (Some(x), Some(y)) = (cursor.next(), cursor.next()) else {
-        return Err(Error::Synth("Insufficient interpolation values".into()));
+        return Err(Error::InvalidSource(
+            "Insufficient interpolation values".into(),
+        ));
     };
     Ok(Point::new(x + 0.0, y + 0.0))
 }

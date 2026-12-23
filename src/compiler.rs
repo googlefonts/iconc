@@ -2,8 +2,7 @@
 
 use crate::CodepointsLoader;
 use crate::error::{Error, Result};
-use crate::fileio::{FileProvider, StdFileProvider};
-use crate::glyphs_loader::load_glyphs_font_with;
+use crate::files::{Files, at};
 use crate::ir_source::InMemoryGlyphSpec;
 use crate::manifest::{
     SourceConfig, TargetConfig, is_blank_path, project_glyphs, resolve_target_projection,
@@ -14,7 +13,8 @@ use crate::pipeline::{self, BuildPlan, FontTargetSpec};
 use crate::space::{FontSpace, parse_axis_mappings, parse_manual_rules};
 use crate::split_glyph_base;
 use fontdrasil::types::GlyphName;
-use glyphs_reader::Font;
+use fontdrasil::util::component_cycles;
+use glyphs_reader::{FileReader, Font, StdFileReader};
 use regex::RegexSet;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -79,18 +79,17 @@ impl Default for CompileOptions {
 pub struct Compiler<'a> {
     inputs: Vec<PathBuf>,
     options: CompileOptions,
-    files: &'a dyn FileProvider,
+    files: &'a (dyn FileReader + Sync),
     codepoints_loader: Option<&'a CodepointsLoader>,
 }
 
 impl<'a> Compiler<'a> {
-    /// Creates a compiler for `inputs` using [`StdFileProvider`] and default [`CompileOptions`].
+    /// Creates a compiler for `inputs` using [`StdFileReader`] and default [`CompileOptions`].
     pub fn new(inputs: impl IntoIterator<Item = PathBuf>) -> Self {
-        static DEFAULT_FILES: StdFileProvider = StdFileProvider;
         Self {
             inputs: inputs.into_iter().collect(),
             options: CompileOptions::default(),
-            files: &DEFAULT_FILES,
+            files: &StdFileReader,
             codepoints_loader: None,
         }
     }
@@ -100,8 +99,8 @@ impl<'a> Compiler<'a> {
         Self { options, ..self }
     }
 
-    /// Overrides the filesystem provider (e.g. a virtual or remote filesystem).
-    pub fn with_file_provider(self, files: &'a dyn FileProvider) -> Self {
+    /// Overrides the file reader (e.g. a virtual or remote filesystem).
+    pub fn with_file_provider(self, files: &'a (dyn FileReader + Sync)) -> Self {
         Self { files, ..self }
     }
 
@@ -151,8 +150,8 @@ impl<'a> Compiler<'a> {
         Ok(built)
     }
 
-    /// Compiles selected targets and streams each `.ttf` straight under `output_dir` via the
-    /// configured [`FileProvider`], returning the written output paths sorted ascending.
+    /// Compiles selected targets and writes each `.ttf` under `output_dir`, returning the written
+    /// output paths sorted ascending.
     pub fn compile_to_dir(&self, output_dir: &Path) -> Result<Vec<PathBuf>> {
         if is_blank_path(output_dir) {
             return Err(Error::InvalidConfig(
@@ -164,13 +163,9 @@ impl<'a> Compiler<'a> {
             if let Some(parent) = font.output_path.parent()
                 && !parent.as_os_str().is_empty()
             {
-                self.files
-                    .create_dir_all(parent)
-                    .map_err(|e| Error::io(parent, e))?;
+                std::fs::create_dir_all(parent).map_err(at(parent))?;
             }
-            self.files
-                .write(&font.output_path, &font.bytes)
-                .map_err(|e| Error::io(&font.output_path, e))?;
+            std::fs::write(&font.output_path, &font.bytes).map_err(at(&font.output_path))?;
             written.push(font.output_path);
             Ok(())
         })?;
@@ -187,7 +182,7 @@ impl<'a> Compiler<'a> {
         let manifests: Vec<SourceConfig> = self
             .inputs
             .iter()
-            .map(|p| SourceConfig::load_with(p, self.files))
+            .map(|p| SourceConfig::load_with(p, &Files(self.files)))
             .collect::<Result<_>>()?;
         if let Some(src) = self.options.source.as_deref()
             && is_blank_path(src)
@@ -250,7 +245,7 @@ impl<'a> Compiler<'a> {
 
         for manifest in matching_manifests {
             let source_path = self.options.source.as_deref().unwrap_or(&manifest.source);
-            let source = load_glyphs_font_with(source_path, self.files)?;
+            let source = load_font(source_path, &Files(self.files))?;
             let plan = build_plan_for_manifest(
                 &source,
                 manifest,
@@ -300,6 +295,19 @@ impl<'a> Compiler<'a> {
     }
 }
 
+fn load_font(path: &Path, files: &Files) -> Result<Font> {
+    let font = Font::load_with_reader(path, files).map_err(|e| match e {
+        glyphs_reader::error::Error::IoError(e) => Error::Io(e),
+        e => Error::InvalidSource(format!("{}: {e}", path.display())),
+    })?;
+    if let Some(name) = component_cycles(&font.glyphs).first() {
+        return Err(Error::InvalidSource(format!(
+            "'{name}' is a component of itself"
+        )));
+    }
+    Ok(font)
+}
+
 fn validate_unique_selected_outputs(
     manifests: &[SourceConfig],
     selected: Option<&HashSet<&str>>,
@@ -328,7 +336,7 @@ fn build_plan_for_manifest(
     opts: &CompileOptions,
     override_codepoints: Option<&CodepointMap>,
     output_dir: Option<&Path>,
-    files: &dyn FileProvider,
+    files: &(dyn FileReader + Sync),
     codepoints_loader: Option<&CodepointsLoader>,
 ) -> Result<BuildPlan> {
     let manual_rules = manifest

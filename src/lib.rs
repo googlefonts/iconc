@@ -12,8 +12,7 @@ pub mod cli;
 pub(crate) mod compiler;
 pub(crate) mod error;
 pub(crate) mod features;
-pub(crate) mod fileio;
-pub(crate) mod glyphs_loader;
+mod files;
 pub(crate) mod ir_source;
 pub(crate) mod manifest;
 pub(crate) mod nam;
@@ -27,12 +26,13 @@ mod testing;
 
 pub use crate::compiler::{BuiltFont, CompileOptions, Compiler, TargetInfo};
 pub use crate::error::{Error, Result};
-pub use crate::fileio::{FileProvider, StdFileProvider};
 pub use crate::nam::CodepointMap;
 pub use crate::outline::CurveMode;
+pub use glyphs_reader::{FileReader, StdFileReader};
 
 /// Optional custom parser for manifest or option `codepoints` files.
-pub type CodepointsLoader = dyn Fn(&std::path::Path, &dyn FileProvider) -> Result<CodepointMap>;
+pub type CodepointsLoader =
+    dyn Fn(&std::path::Path, &(dyn FileReader + Sync)) -> Result<CodepointMap>;
 
 /// Splits `name` into `(base, Some(suffix))` at the first `.` after index 0, or `(name, None)`
 /// for unsuffixed glyphs and leading-dot glyphs such as `.notdef`.

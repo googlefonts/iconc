@@ -252,7 +252,7 @@ fn load_and_synthesize_master_pool(
                         .as_ref()
                         .map(|outline| {
                             outline.to_ir().map_err(|e| {
-                                Error::Parse(format!("invalid path in '{glyph_name}': {e}"))
+                                Error::InvalidSource(format!("invalid path in '{glyph_name}': {e}"))
                             })
                         })
                         .transpose()

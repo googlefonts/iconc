@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use clap::Parser;
-use iconc::{CompileOptions, Compiler, CurveMode, Error, FileProvider, Result};
+use iconc::{CompileOptions, Compiler, CurveMode, Error, FileReader, Result};
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -67,7 +67,7 @@ impl CliArgs {
 
     /// Initializes stderr logging, configures Rayon if `--jobs` is set, handles `--list` or
     /// compiles all requested targets via `files`, and prints a summary.
-    pub fn run(&self, files: &dyn FileProvider) -> ExitCode {
+    pub fn run(&self, files: &(dyn FileReader + Sync)) -> ExitCode {
         self.run_with_codepoints_loader(files, None)
     }
 
@@ -75,7 +75,7 @@ impl CliArgs {
     /// (defaults to [`iconc::CodepointMap::load_nam`]).
     pub fn run_with_codepoints_loader(
         &self,
-        files: &dyn FileProvider,
+        files: &(dyn FileReader + Sync),
         codepoints_loader: Option<&CodepointsLoader>,
     ) -> ExitCode {
         init_logger();
@@ -95,7 +95,7 @@ impl CliArgs {
         }
     }
 
-    fn list_targets(&self, files: &dyn FileProvider) -> ExitCode {
+    fn list_targets(&self, files: &(dyn FileReader + Sync)) -> ExitCode {
         match Compiler::new(self.manifests.clone())
             .with_file_provider(files)
             .list_targets()
@@ -128,7 +128,7 @@ impl CliArgs {
 
     fn execute(
         &self,
-        files: &dyn FileProvider,
+        files: &(dyn FileReader + Sync),
         codepoints_loader: Option<&CodepointsLoader>,
     ) -> Result<Vec<PathBuf>> {
         if self.manifests.is_empty() {
@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn cli_run_supports_list_target_filter_and_codepoints_flag() {
-        use iconc::StdFileProvider;
+        use iconc::StdFileReader;
         use write_fonts::read::{FontRef, TableProvider};
 
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -339,7 +339,7 @@ versionMinor = 0;
             jobs: None,
             parallel_fonts: Some(2),
         };
-        assert_eq!(list_args.run(&StdFileProvider), ExitCode::SUCCESS);
+        assert_eq!(list_args.run(&StdFileReader), ExitCode::SUCCESS);
 
         let out_dir = tmp.path().join("cli_out");
         let args = CliArgs {
@@ -354,7 +354,7 @@ versionMinor = 0;
             parallel_fonts: Some(2),
         };
 
-        assert_eq!(args.run(&StdFileProvider), ExitCode::SUCCESS);
+        assert_eq!(args.run(&StdFileReader), ExitCode::SUCCESS);
         let built_bytes = std::fs::read(out_dir.join("OUT/Cli[wght].ttf")).expect("read ttf");
         let fref = FontRef::new(&built_bytes).expect("parse ttf");
         assert!(
@@ -370,7 +370,7 @@ versionMinor = 0;
     fn cli_execute_reports_missing_manifests_before_output_dir() {
         let empty = CliArgs::try_parse_from(["iconc"]).expect("parse empty");
         let err = empty
-            .execute(&iconc::StdFileProvider, None)
+            .execute(&iconc::StdFileReader, None)
             .expect_err("expected missing manifest error");
         assert!(
             err.to_string()

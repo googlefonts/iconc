@@ -6,8 +6,8 @@ pub(crate) use projection::{project_glyphs, resolve_target_projection};
 
 use crate::error::{Error, Result};
 use crate::features::{LigatureConfig, VariationRuleConfig};
-use crate::fileio::FileProvider;
 use crate::space::{AxisConfig, AxisMappingConfig};
+use glyphs_reader::FileReader;
 use indexmap::IndexMap;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -103,12 +103,10 @@ pub(crate) struct SourceConfig {
 impl SourceConfig {
     /// Loads and validates a [`SourceConfig`] manifest from `path` via `files`, resolving
     /// manifest-relative `source` and `codepoints` paths.
-    pub(crate) fn load_with(path: &Path, files: &dyn FileProvider) -> Result<Self> {
-        let text = files.read_to_string(path).map_err(|e| Error::io(path, e))?;
-        let parsed: Self = serde_json::from_str(&text).map_err(|source| Error::Json {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    pub(crate) fn load_with(path: &Path, files: &impl FileReader) -> Result<Self> {
+        let text = files.read_to_string(path)?;
+        let parsed: Self = serde_json::from_str(&text)
+            .map_err(|e| Error::InvalidConfig(format!("{}: {e}", path.display())))?;
 
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let cfg = Self {
@@ -233,7 +231,7 @@ fn normalize_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fileio::StdFileProvider;
+    use glyphs_reader::StdFileReader;
 
     #[test]
     fn manifest_validation_rejects_bad_paths_presets_and_duplicate_outputs() {
@@ -283,7 +281,7 @@ mod tests {
             let p = tmp.path().join(name);
             std::fs::write(&p, body).unwrap();
             assert!(
-                SourceConfig::load_with(&p, &StdFileProvider).is_err(),
+                SourceConfig::load_with(&p, &StdFileReader).is_err(),
                 "expected err: {name}"
             );
         }
