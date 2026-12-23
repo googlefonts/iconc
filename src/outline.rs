@@ -52,7 +52,7 @@ impl Outline {
 
         let mut drawn: Vec<&mut Self> = outlines.iter_mut().flatten().collect();
         if !drawn.windows(2).all(|pair| pair[0].is_compatible(pair[1])) {
-            return Err(Error::Parse(format!(
+            return Err(Error::InvalidSource(format!(
                 "the masters of '{}' are not compatible",
                 glyph.name
             )));
@@ -181,7 +181,7 @@ fn decompose(
                 let base = (font.glyphs.get(&component.name))
                     .and_then(|glyph| layer_of(glyph, master))
                     .ok_or_else(|| {
-                        Error::Parse(format!(
+                        Error::InvalidSource(format!(
                             "component '{}' is not drawn in master '{}'",
                             component.name, master.name
                         ))
@@ -337,14 +337,14 @@ mod tests {
         let error = read_with(&[icon], "icon", CurveMode::Fontc).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "Parse error: the masters of 'icon' are not compatible"
+            "the masters of 'icon' are not compatible"
         );
 
         let icon = glyph("icon", 0, ["{ ref = dot; }"; 3]);
         let error = read_with(&[icon], "icon", CurveMode::Fontc).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "Parse error: component 'dot' is not drawn in master 'Regular'"
+            "component 'dot' is not drawn in master 'Regular'"
         );
     }
 

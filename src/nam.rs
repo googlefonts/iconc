@@ -1,7 +1,8 @@
 //! Standard `.nam` codepoint namelist loader (`0xE88A home`).
 
 use crate::error::{Error, Result};
-use crate::fileio::FileProvider;
+use crate::files::Files;
+use glyphs_reader::FileReader;
 use regex::RegexSet;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -66,8 +67,8 @@ impl CodepointMap {
     }
 
     /// Loads a `.nam` codepoints file using `files`.
-    pub fn load_nam(path: &Path, files: &dyn FileProvider) -> Result<Self> {
-        let content = files.read_to_string(path).map_err(|e| Error::io(path, e))?;
+    pub fn load_nam(path: &Path, files: &(dyn FileReader + Sync)) -> Result<Self> {
+        let content = Files(files).read_to_string(path)?;
         Self::parse_nam(&content, path)
     }
 
@@ -235,26 +236,26 @@ fn parse_nam_line<'a>(
     }
     let mut parts = line.split_whitespace();
     let (Some(cp_token), Some(raw_name)) = (parts.next(), parts.next()) else {
-        return Err(Error::Parse(format!(
+        return Err(Error::InvalidConfig(format!(
             "Incomplete .nam entry '{line}' at {}:{line_num} (expected '<codepoint> <glyph_name>')",
             source.display(),
         )));
     };
     let hex = strip_codepoint_prefix(cp_token);
     if hex.starts_with('+') {
-        return Err(Error::Parse(format!(
+        return Err(Error::InvalidConfig(format!(
             "Invalid codepoint '{cp_token}' at {}:{line_num}: unexpected '+' sign",
             source.display(),
         )));
     }
     let cp = u32::from_str_radix(hex, 16).map_err(|e| {
-        Error::Parse(format!(
+        Error::InvalidConfig(format!(
             "Invalid codepoint '{cp_token}' at {}:{line_num}: {e}",
             source.display(),
         ))
     })?;
     if char::from_u32(cp).is_none() {
-        return Err(Error::Parse(format!(
+        return Err(Error::InvalidConfig(format!(
             "Codepoint {cp_token} is not a valid Unicode scalar value at {}:{line_num}",
             source.display(),
         )));

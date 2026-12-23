@@ -84,7 +84,7 @@ impl InMemoryFontSource {
         let template_master = master_order
             .first()
             .and_then(|&idx| source.masters.get(idx))
-            .ok_or_else(|| IconError::Parse("Source has zero masters".into()))?;
+            .ok_or_else(|| IconError::InvalidSource("Source has zero masters".into()))?;
 
         let wrap_ir = |err: Error| IconError::Fontc(format!("{}: {err}", diag_path.display()));
         let axes = to_ir_axes(&space.axes).map_err(wrap_ir)?;
