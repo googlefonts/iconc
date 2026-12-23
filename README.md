@@ -105,7 +105,6 @@ Paths are relative to the manifest. Unknown fields are errors.
 | [`mappings`](#mappings) | Extra masters, derived from the others |
 | [`rules`](#rules) | Substitutions that depend on the axes (`rclt`) |
 | `aliases` | Other names of icons: `alias → icon`. An icon gets the ligatures and codepoints of its aliases |
-| `codepoint_only_aliases` | Aliases without a ligature |
 | [`targets`](#targets) | The fonts to build |
 | [`presets`](#targets) | Glyph filters for targets to share |
 
@@ -195,6 +194,7 @@ A glyph filter selects and renames glyphs. All fields are optional:
 | Field | |
 | :--- | :--- |
 | `exclude_glyphs` | Icons to leave out with all their variants, and aliases to leave out |
+| `codepoint_only_aliases` | Aliases that give their icon a codepoint without a ligature |
 | `exclude_variants` | Variants to leave out |
 | `superseded_variants` | `variant → better variant`. Leaves out the first where an icon has both |
 | `promote_variants` | Variants that take the place of their icon. The first that an icon has wins |

@@ -103,10 +103,20 @@ impl TargetPlan {
     }
 }
 
+/// Whether `names` matches `name` in either `_10k` or `10k` spelling.
+fn contains_name(names: &HashSet<String>, name: &str) -> bool {
+    spellings(name).any(|name| names.contains(&name))
+}
+
 impl GlyphFilter {
     /// Whether this leaves out an icon or alias.
     fn excludes_name(&self, name: &str) -> bool {
-        spellings(name).any(|name| self.exclude_glyphs.contains(&name))
+        contains_name(&self.exclude_glyphs, name)
+    }
+
+    /// Whether this suppresses the ligature for an alias while keeping its codepoint.
+    fn suppresses_ligature(&self, name: &str) -> bool {
+        contains_name(&self.codepoint_only_aliases, name)
     }
 
     /// Whether this leaves out `variant` of an `icon` that has `all_variants`.
@@ -221,8 +231,11 @@ fn ligatures(manifest: &Manifest, target: &Target, glyphs: &TargetGlyphs) -> Str
     let icons = (glyphs.iter())
         .filter(|(name, glyph)| !name.as_str().contains('.') && !glyph.is_text())
         .map(|(name, _)| (typed_name(name.as_str()), name.clone()));
+    let filters = filters(manifest, target);
     let aliases = (aliases(manifest, target, glyphs).into_iter()).filter(|(alias, _)| {
-        !(manifest.codepoint_only_aliases.iter()).any(|name| typed_name(name) == *alias)
+        !filters
+            .iter()
+            .any(|filter| filter.suppresses_ligature(alias))
     });
 
     // An icon keeps its name when an alias claims it too.
@@ -576,8 +589,15 @@ mod tests {
                     "mee": "missing",
                     "ten_k": "10k",
                 },
-                "codepoint_only_aliases": ["hee"],
-                "targets": { "icons": { "output": "Icons.ttf", "glyphs": { "exclude_glyphs": ["moo", "o_o"] } } },
+                "targets": {
+                    "icons": {
+                        "output": "Icons.ttf",
+                        "glyphs": {
+                            "exclude_glyphs": ["moo", "o_o"],
+                            "codepoint_only_aliases": ["hee"],
+                        },
+                    },
+                },
             }),
             &CodepointMap::new(),
         );
@@ -598,6 +618,76 @@ feature rlig {
     }
 
     #[test]
+    fn suppresses_codepoint_only_aliases_per_target_and_preset() {
+        let codepoints = CodepointMap::from([
+            ("old_home".to_owned(), vec!['\u{E002}']),
+            ("secret".to_owned(), vec!['\u{E003}']),
+        ]);
+        let font = font(&squares(&[
+            "h=h",
+            "o=o",
+            "m=m",
+            "e=e",
+            "s=s",
+            "c=c",
+            "r=r",
+            "t=t",
+            "l=l",
+            "d=d",
+            "underscore=_",
+            "home",
+        ]));
+        let manifest = manifest(json!({
+            "aliases": {
+                "old_home": "home",
+                "secret": "home",
+            },
+            "presets": {
+                "restricted": { "codepoint_only_aliases": ["secret"] },
+            },
+            "targets": {
+                "full": { "output": "Full.ttf" },
+                "public": {
+                    "output": "Public.ttf",
+                    "preset": "restricted",
+                    "glyphs": { "codepoint_only_aliases": ["old_home"] },
+                },
+            },
+        }));
+        let space = DesignSpace::new(&font, &manifest).unwrap();
+
+        let full = TargetPlan::new(
+            &font,
+            &space,
+            &manifest,
+            &manifest.targets["full"],
+            &codepoints,
+        );
+        assert_eq!(full.glyphs["home"].codepoints, vec![0xE002, 0xE003]);
+        assert!(
+            full.ligatures
+                .contains(r"\o \l \d \underscore \h \o \m \e by \home;")
+        );
+        assert!(full.ligatures.contains(r"\s \e \c \r \e \t by \home;"));
+
+        let public = TargetPlan::new(
+            &font,
+            &space,
+            &manifest,
+            &manifest.targets["public"],
+            &codepoints,
+        );
+        assert_eq!(public.glyphs["home"].codepoints, vec![0xE002, 0xE003]);
+        assert!(
+            !public
+                .ligatures
+                .contains(r"\o \l \d \underscore \h \o \m \e")
+        );
+        assert!(!public.ligatures.contains(r"\s \e \c \r \e \t"));
+        assert!(public.ligatures.contains(r"\h \o \m \e by \home;"));
+    }
+
+    #[test]
     fn treats_both_spellings_of_a_leading_digit_the_same() {
         for (a, b) in [
             ("10k", "10k"),
@@ -614,6 +704,9 @@ feature rlig {
                 )
             };
             let aliases = json!({ a: "home" });
+            let codepoint_only = json!({
+                "icons": { "output": "Icons.ttf", "glyphs": { "codepoint_only_aliases": [b] } }
+            });
             let excluding =
                 json!({ "icons": { "output": "Icons.ttf", "glyphs": { "exclude_glyphs": [b] } } });
             // The icon that people get when they type `10k`, and the one with its codepoint.
@@ -626,7 +719,7 @@ feature rlig {
                 ),
                 (
                     &["home"],
-                    json!({ "aliases": aliases, "codepoint_only_aliases": [b] }),
+                    json!({ "aliases": aliases, "targets": codepoint_only }),
                     "",
                     "home",
                 ),
