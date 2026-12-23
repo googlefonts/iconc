@@ -3,11 +3,13 @@
 pub(crate) mod metadata;
 
 use crate::error::{Error as IconError, Result as IconResult};
+use crate::masters::DesignSpace;
+use crate::outline::Outline;
 use crate::space::{FontSpace, to_ir_axes};
 use fontdrasil::coords::NormalizedLocation;
 use fontdrasil::orchestration::{Access, AccessBuilder, Work};
 use fontdrasil::types::{Axes, GlyphName};
-use fontir::error::Error;
+use fontir::error::{BadGlyph, Error};
 use fontir::ir::{
     self, FeatureSources, FeaturesSource, GlobalMetrics, GlyphAnchors, GlyphOrder,
     KerningLocations, PreliminaryGdefCategories, StaticMetadata,
@@ -18,12 +20,12 @@ use glyphs_reader::{Font, FontMaster};
 use metadata::{
     build_global_metrics, build_glyph_order, build_static_metadata, default_design_location,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// Shared pre-lowered glyph outlines indexed by `[orig_glyph_idx][pool_master_idx]`.
-pub(crate) type MasterGlyphPool = Vec<Vec<Option<ir::GlyphInstance>>>;
+/// Shared glyph outlines indexed by source glyph order index, for each authored master.
+pub(crate) type MasterGlyphPool = HashMap<usize, Vec<Option<Outline>>>;
 
 /// Lightweight per-variant glyph descriptor referencing an entry in the shared `MasterGlyphPool`.
 #[derive(Clone, Debug)]
@@ -42,6 +44,7 @@ pub(crate) struct InMemoryFontSource {
     global_metrics: Mutex<Option<GlobalMetrics>>,
     features: Mutex<Option<FeatureSources>>,
     glyph_specs: Mutex<Option<Vec<InMemoryGlyphSpec>>>,
+    design_space: Arc<DesignSpace>,
     glyph_pool: Arc<MasterGlyphPool>,
     master_norm_locs: Arc<[(usize, NormalizedLocation)]>,
 }
@@ -60,6 +63,7 @@ pub(crate) struct FontSourceBuildArgs<'a> {
     pub diag_path: &'a Path,
     pub family_name_override: Option<&'a str>,
     pub space: &'a FontSpace,
+    pub design_space: Arc<DesignSpace>,
     pub master_order: &'a [usize],
     pub total_masters: usize,
     pub glyph_pool: Arc<MasterGlyphPool>,
@@ -74,6 +78,7 @@ impl InMemoryFontSource {
             diag_path,
             family_name_override,
             space,
+            design_space,
             master_order,
             total_masters,
             glyph_pool,
@@ -124,6 +129,7 @@ impl InMemoryFontSource {
             global_metrics: Mutex::new(Some(global_metrics)),
             features: Mutex::new(Some(features)),
             glyph_specs: Mutex::new(Some(glyph_specs)),
+            design_space,
             glyph_pool,
             master_norm_locs,
         })
@@ -174,6 +180,7 @@ impl Source for InMemoryFontSource {
                     orig_glyph_idx: spec.orig_glyph_idx,
                     export: spec.export,
                     codepoints: Mutex::new(Some(spec.codepoints)),
+                    design_space: Arc::clone(&self.design_space),
                     glyph_pool: Arc::clone(&self.glyph_pool),
                     master_norm_locs: Arc::clone(&self.master_norm_locs),
                 }) as Box<IrWork>
@@ -265,6 +272,7 @@ struct InMemoryGlyphIrWork {
     orig_glyph_idx: usize,
     export: bool,
     codepoints: Mutex<Option<HashSet<u32>>>,
+    design_space: Arc<DesignSpace>,
     glyph_pool: Arc<MasterGlyphPool>,
     master_norm_locs: Arc<[(usize, NormalizedLocation)]>,
 }
@@ -282,10 +290,14 @@ impl Work<Context, WorkId, Error> for InMemoryGlyphIrWork {
         let mut builder = ir::GlyphBuilder::new(self.glyph_name.clone());
         builder.emit_to_binary = self.export;
         builder.codepoints = take_once(&self.codepoints, "glyph codepoints")?;
-        let pool_masters = &self.glyph_pool[self.orig_glyph_idx];
+        let pool_masters = &self.glyph_pool[&self.orig_glyph_idx];
         for (pool_idx, norm_loc) in self.master_norm_locs.iter() {
-            if let Some(instance) = pool_masters.get(*pool_idx).and_then(Option::as_ref) {
-                builder.try_add_source(norm_loc, instance.clone())?;
+            let weights = &self.design_space.masters[*pool_idx].weights;
+            if let Some(outline) = Outline::blend(pool_masters, weights) {
+                let instance = outline
+                    .to_ir()
+                    .map_err(|e| BadGlyph::new(self.glyph_name.clone(), e))?;
+                builder.try_add_source(norm_loc, instance)?;
             }
         }
         context
@@ -412,11 +424,27 @@ versionMinor = 2;
 
     fn build_test_source(font: &Font) -> InMemoryFontSource {
         let mut space = FontSpace::default();
-        let master_order = populate_space_from_source(&mut space, font).unwrap();
-        let pool = Arc::new(vec![vec![
-            Some(ir::GlyphInstance::default());
-            master_order.len()
-        ]]);
+        let _ = populate_space_from_source(&mut space, font).unwrap();
+        let ir_axes = to_ir_axes(&space.axes).unwrap();
+        let design_space = Arc::new(DesignSpace::new(font, &ir_axes, &[]).unwrap());
+        let master_order: Vec<usize> = (0..font.masters.len()).collect();
+        space.sources = design_space
+            .masters
+            .iter()
+            .enumerate()
+            .map(|(pool_idx, master)| crate::space::SourceLocation {
+                pool_idx,
+                style_name: font.masters[pool_idx].name.clone(),
+                location: master.location.clone(),
+            })
+            .collect();
+        let outlines = Outline::read(
+            font,
+            &font.glyphs[".notdef"],
+            crate::outline::CurveMode::Fontc,
+        )
+        .unwrap();
+        let pool = Arc::new(HashMap::from([(0, outlines)]));
         let specs = vec![InMemoryGlyphSpec {
             glyph_name: GlyphName::new(".notdef"),
             orig_glyph_idx: 0,
@@ -428,6 +456,7 @@ versionMinor = 2;
             diag_path: Path::new("out.ttf"),
             family_name_override: None,
             space: &space,
+            design_space,
             master_order: &master_order,
             total_masters: master_order.len(),
             glyph_pool: pool,
@@ -599,7 +628,39 @@ versionMinor = 2;
                 .into_iter()
                 .collect(),
         });
-        let pool = Arc::new(vec![vec![Some(ir::GlyphInstance::default()); 3]]);
+        let ir_axes = to_ir_axes(&space.axes).unwrap();
+        let mapping = crate::space::SpaceMapping {
+            name: "Synth_0".into(),
+            input: [(Tag::new(b"wght"), DesignCoord::new(550.0))]
+                .into_iter()
+                .collect(),
+            output: [(Tag::new(b"wght"), DesignCoord::new(550.0))]
+                .into_iter()
+                .collect(),
+        };
+        let design_space = Arc::new(DesignSpace::new(&font, &ir_axes, &[mapping]).unwrap());
+        let master_order: Vec<usize> = (0..font.masters.len()).collect();
+        space.sources = design_space
+            .masters
+            .iter()
+            .enumerate()
+            .map(|(pool_idx, master)| SourceLocation {
+                pool_idx,
+                style_name: font
+                    .masters
+                    .get(pool_idx)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| "Synth_0".into()),
+                location: master.location.clone(),
+            })
+            .collect();
+        let outlines = Outline::read(
+            &font,
+            &font.glyphs[".notdef"],
+            crate::outline::CurveMode::Fontc,
+        )
+        .unwrap();
+        let pool = Arc::new(HashMap::from([(0, outlines)]));
         let specs = vec![InMemoryGlyphSpec {
             glyph_name: GlyphName::new(".notdef"),
             orig_glyph_idx: 0,
@@ -611,6 +672,7 @@ versionMinor = 2;
             diag_path: Path::new("out.ttf"),
             family_name_override: None,
             space: &space,
+            design_space,
             master_order: &master_order,
             total_masters: 3,
             glyph_pool: pool,

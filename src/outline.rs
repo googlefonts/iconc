@@ -1,4 +1,4 @@
-//! Glyph outlines: read from the source and converted to quadratics.
+//! Glyph outlines: read from the source, converted to quadratics, and blended into masters.
 
 mod curves;
 
@@ -6,7 +6,7 @@ use crate::{Error, Result};
 use fontir::error::PathConversionError;
 use fontir::ir::{GlyphInstance, GlyphPathBuilder};
 use glyphs_reader::{Font, FontMaster, Glyph, Layer, Node, NodeType, Shape};
-use kurbo::BezPath;
+use kurbo::{BezPath, Point};
 
 /// How cubic curves become the quadratic ones of TrueType.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -93,6 +93,23 @@ impl Outline {
             outline.contours.iter().map(is_on_curve).collect()
         };
         points(self) == points(other)
+    }
+
+    /// Adds up the drawings of `masters` by weight; `None` if one of them is missing.
+    pub(crate) fn blend(masters: &[Option<Self>], weights: &[(usize, f64)]) -> Option<Self> {
+        let parts = (weights.iter())
+            .map(|&(master, weight)| Some((masters[master].as_ref()?, weight)))
+            .collect::<Option<Vec<_>>>()?;
+        let mut blend = parts.first()?.0.clone();
+        blend.width = parts.iter().map(|(part, weight)| part.width * weight).sum();
+        for (c, contour) in blend.contours.iter_mut().enumerate() {
+            for (n, node) in contour.iter_mut().enumerate() {
+                node.pt = (parts.iter()).fold(Point::ZERO, |sum, (part, weight)| {
+                    sum + part.contours[c][n].pt.to_vec2() * *weight
+                });
+            }
+        }
+        Some(blend)
     }
 
     pub(crate) fn to_ir(&self) -> std::result::Result<GlyphInstance, PathConversionError> {
@@ -239,7 +256,7 @@ fn to_path(nodes: &[Node]) -> std::result::Result<BezPath, PathConversionError> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{closed, font, glyph};
+    use crate::testing::{closed, font, glyph, squares};
 
     const SQUARE: &str = "(0,0,l),(100,0,l),(100,100,l),(0,100,l)";
 
@@ -365,5 +382,18 @@ mod tests {
                 "{attributes}"
             );
         }
+    }
+
+    #[test]
+    fn blends_masters() {
+        let font = font(&squares(&["icon"]));
+        let outlines = Outline::read(&font, &font.glyphs["icon"], CurveMode::Fontc).unwrap();
+        let blend = Outline::blend(&outlines, &[(0, -0.5), (1, 0.5), (2, 1.0)]).unwrap();
+        assert_eq!(blend.width, 1000.0);
+        // Rotated right by 1 in Fontc mode: node 3 is (size, size) (was index 2 before rotation).
+        assert_eq!(blend.contours[0][3].pt, Point::new(450.0, 450.0));
+
+        let missing = [outlines[0].clone(), None];
+        assert!(Outline::blend(&missing, &[(0, 0.5), (1, 0.5)]).is_none());
     }
 }

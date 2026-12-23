@@ -15,12 +15,12 @@ pub(crate) mod features;
 mod files;
 pub(crate) mod ir_source;
 pub(crate) mod manifest;
+mod masters;
 pub(crate) mod nam;
 mod outline;
 pub(crate) mod pipeline;
 pub(crate) mod remove_axis;
 pub(crate) mod space;
-pub(crate) mod synth;
 #[cfg(test)]
 mod testing;
 
