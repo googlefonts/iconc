@@ -1,11 +1,12 @@
 //! Presents a target to `fontc` as a font source.
 
+use crate::manifest::{Manifest, Target};
 use crate::masters::{DesignSpace, design_location, normalize};
 use crate::outline::Outline;
-use crate::space::{FontSpace, to_ir_axes, to_ir_variations};
+use crate::target::{TargetGlyphs, TargetPlan};
 use fontdrasil::coords::{NormalizedLocation, UserCoord};
 use fontdrasil::orchestration::Work;
-use fontdrasil::types::{Axes, GlyphName, Tag};
+use fontdrasil::types::{Axes, GlyphName};
 use fontir::error::{BadGlyph, Error};
 use fontir::ir::{
     AxisValueLabel, FeatureSources, FeaturesSource, GlobalMetric, GlobalMetrics,
@@ -18,32 +19,12 @@ use glyphs_reader::{Font, InstanceType};
 use glyphs2fontir::source::{
     names, populate_master_global_metrics, populate_misc_metadata, selection_flags,
 };
-use indexmap::IndexMap;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use write_fonts::tables::gasp::{GaspRange, GaspRangeBehavior};
 use write_fonts::tables::os2::SelectionFlags;
 use write_fonts::types::NameId;
-
-/// Lightweight per-variant glyph descriptor referencing an entry in [`SharedSource::outlines`].
-#[derive(Clone, Debug)]
-pub(crate) struct InMemoryGlyphSpec {
-    pub glyph_name: GlyphName,
-    pub orig_glyph_idx: usize,
-    pub export: bool,
-    pub codepoints: HashSet<u32>,
-}
-
-/// The glyphs of a target by name, in source order.
-pub(crate) type TargetGlyphs = IndexMap<GlyphName, TargetGlyph>;
-
-#[derive(Debug)]
-pub(crate) struct TargetGlyph {
-    /// Index of the drawing in the glyph order of the source.
-    pub source: usize,
-    pub codepoints: Vec<u32>,
-}
 
 /// What the targets of a manifest share.
 #[derive(Debug)]
@@ -73,14 +54,17 @@ struct IconFont {
 impl IconSource {
     pub(crate) fn new(
         shared: Arc<SharedSource>,
-        target_space: &FontSpace,
-        family_name: Option<&str>,
-        glyphs: TargetGlyphs,
-        ligatures: String,
+        manifest: &Manifest,
+        target: &Target,
+        plan: TargetPlan,
     ) -> Result<Self, Error> {
         let SharedSource { font, space, .. } = shared.as_ref();
-        let axes = to_ir_axes(&target_space.axes)?;
-        let variations = to_ir_variations(&target_space.rules, &axes)?;
+        let TargetPlan {
+            axes,
+            glyphs,
+            variations,
+            ligatures,
+        } = plan;
         let masters: Vec<_> = (space.masters.iter().enumerate())
             .filter(|(_, master)| space.is_on(&axes, &master.location))
             .map(|(i, master)| (normalize(&axes, &master.location), i))
@@ -90,7 +74,7 @@ impl IconSource {
         let flags = selection_flags(font, master, None);
         let mut metadata = StaticMetadata::new(
             font.units_per_em,
-            font_names(font, family_name, flags),
+            font_names(font, target.family_name.as_deref(), flags),
             axes.clone().into_inner(),
             named_instances(font, space, &axes),
             masters
@@ -102,15 +86,9 @@ impl IconSource {
             None,
             false,
         )?;
-        let stat = stat_axes(target_space, &metadata.axes);
-        let elided_fallback = target_space
-            .elided_fallback_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if stat.iter().any(|axis| !axis.labels.is_empty()) || elided_fallback.is_some() {
-            metadata.set_stat(stat, elided_fallback)?;
+        let stat = stat_axes(manifest, &axes);
+        if stat.iter().any(|axis| !axis.labels.is_empty()) {
+            metadata.set_stat(stat, None)?;
         }
         metadata.variations = variations;
         populate_misc_metadata(&mut metadata.misc, font, master, None, flags)?;
@@ -368,35 +346,25 @@ fn named_instances(font: &Font, space: &DesignSpace, axes: &Axes) -> Vec<NamedIn
         .collect()
 }
 
-fn stat_axes(space: &FontSpace, axes: &Axes) -> Vec<StatAxis> {
+fn stat_axes(manifest: &Manifest, axes: &Axes) -> Vec<StatAxis> {
     (axes.iter())
-        .filter_map(|axis| {
-            let config = space
-                .axes
-                .iter()
-                .find(|cfg| Tag::new_checked(cfg.tag.as_bytes()).ok() == Some(axis.tag))?;
-            let range = axis.min.into_inner()..=axis.max.into_inner();
+        .map(|axis| {
+            let config = &manifest.axes[&axis.tag];
             let labels = (config.stat.iter())
-                .filter_map(|label| {
-                    let value = UserCoord::new(label.value).into_inner();
-                    range.contains(&value).then(|| AxisValueLabel {
-                        name: label.name.clone(),
-                        value,
-                        min_value: None,
-                        max_value: None,
-                        linked_value: label
-                            .linked
-                            .map(|x| UserCoord::new(x).into_inner())
-                            .filter(|x| range.contains(x)),
-                        elidable: label.elidable,
-                        older_sibling: false,
-                    })
+                .map(|label| AxisValueLabel {
+                    name: label.name.clone(),
+                    value: label.value.into(),
+                    min_value: None,
+                    max_value: None,
+                    linked_value: label.linked.map(Into::into),
+                    elidable: UserCoord::new(label.value) == axis.default,
+                    older_sibling: false,
                 })
                 .collect();
-            Some(StatAxis {
+            StatAxis {
                 labels,
                 ..StatAxis::from_axis(axis)
-            })
+            }
         })
         .collect()
 }
@@ -404,73 +372,49 @@ fn stat_axes(space: &FontSpace, axes: &Axes) -> Vec<StatAxis> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codepoints::CodepointMap;
     use crate::outline::CurveMode;
-    use crate::space::{AxisConfig, StatLabelConfig};
-    use crate::testing::{source, squares};
+    use crate::testing::{manifest, source, squares};
+    use serde_json::{Value, json};
 
-    fn shared(raw: &str) -> (Arc<SharedSource>, FontSpace) {
+    fn icon_source(raw: &str, changes: Value) -> IconSource {
         let mut font = Font::load_from_string(raw).unwrap();
-        let target_space = FontSpace {
-            axes: vec![
-                AxisConfig {
-                    tag: "FILL".into(),
-                    name: "Fill".into(),
-                    min: 0.0,
-                    default: 0.0,
-                    max: 1.0,
-                    map: vec![[0.0, 0.0], [1.0, 100.0]],
-                    stat: Vec::new(),
-                },
-                AxisConfig {
-                    tag: "wght".into(),
-                    name: "Weight".into(),
-                    min: 400.0,
-                    default: 400.0,
-                    max: 700.0,
-                    map: Vec::new(),
-                    stat: Vec::new(),
-                },
-            ],
-            ..FontSpace::default()
-        };
-        let ir_axes = to_ir_axes(&target_space.axes).unwrap();
-        let space = DesignSpace::new(&font, &ir_axes, &[]).unwrap();
+        let manifest = manifest(changes);
+        let space = DesignSpace::new(&font, &manifest).unwrap();
         font.default_master_idx = space.default_master;
+        let target = &manifest.targets["icons"];
+        let plan = TargetPlan::new(&font, &space, &manifest, target, &CodepointMap::new());
         let outlines = HashMap::from([(
             0,
             Outline::read(&font, &font.glyphs["home"], CurveMode::Fontc).unwrap(),
         )]);
         font.glyphs.clear();
-        (
-            Arc::new(SharedSource {
-                font,
-                space,
-                outlines,
-            }),
-            target_space,
-        )
+        let shared = Arc::new(SharedSource {
+            font,
+            space,
+            outlines,
+        });
+        IconSource::new(shared, &manifest, target, plan).unwrap()
     }
 
     #[test]
     fn disables_feature_generation_and_guards_empty_stat() {
         let raw = source(&squares(&["home"]));
-        let (shared, mut target_space) = shared(&raw);
-        let icon_source = IconSource::new(
-            Arc::clone(&shared),
-            &target_space,
-            None,
-            IndexMap::new(),
-            String::new(),
-        )
-        .unwrap();
+        let unlabeled = icon_source(
+            &raw,
+            json!({
+                "axes": {
+                    "FILL": { "min": 0, "default": 0, "max": 1, "map": [[0, 0], [1, 100]] },
+                    "wght": { "min": 400, "default": 400, "max": 700 },
+                }
+            }),
+        );
         assert_eq!(
-            icon_source.0.metadata.misc.feature_generation,
+            unlabeled.0.metadata.misc.feature_generation,
             Some(Vec::new())
         );
-        // `StaticMetadata::new` seeds bare variable axes; skipping `set_stat` leaves them
-        // unlabeled without setting `elided_fallback_name`.
         assert!(
-            icon_source
+            unlabeled
                 .0
                 .metadata
                 .misc
@@ -478,18 +422,10 @@ mod tests {
                 .iter()
                 .all(|axis| axis.labels.is_empty())
         );
-        assert!(icon_source.0.metadata.misc.elided_fallback_name.is_none());
+        assert!(unlabeled.0.metadata.misc.elided_fallback_name.is_none());
 
-        target_space.axes[1].stat.push(StatLabelConfig {
-            name: "Regular".into(),
-            value: 400.0,
-            linked: None,
-            elidable: true,
-        });
-        let with_stat =
-            IconSource::new(shared, &target_space, None, IndexMap::new(), String::new()).unwrap();
-        assert_eq!(with_stat.0.metadata.misc.stat_axes.len(), 2);
-        assert_eq!(with_stat.0.metadata.misc.stat_axes[1].labels.len(), 1);
+        let labeled = icon_source(&raw, json!({}));
+        assert_eq!(labeled.0.metadata.misc.stat_axes[1].labels.len(), 2);
     }
 
     #[test]
@@ -498,10 +434,8 @@ mod tests {
             "id = bold;",
             "customParameters = ({ name = vheaVertAscender; value = 700; }); id = bold;",
         );
-        let (shared, target_space) = shared(&raw);
-        let icon_source =
-            IconSource::new(shared, &target_space, None, IndexMap::new(), String::new()).unwrap();
-        let metrics = icon_source.0.global_metrics().unwrap();
+        let src = icon_source(&raw, json!({}));
+        let metrics = src.0.global_metrics().unwrap();
         for metric in [
             GlobalMetric::VheaAscender,
             GlobalMetric::VheaDescender,

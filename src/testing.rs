@@ -1,6 +1,11 @@
-//! Sources for tests.
+//! Sources, manifests, and files for tests.
 
-use glyphs_reader::Font;
+use crate::manifest::Manifest;
+use glyphs_reader::{FileReader, Font};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
 
 /// A Glyphs source with masters at the default, at `wght` 700, and at `FILL` 100.
 pub(crate) fn source(glyphs: &[String]) -> String {
@@ -72,4 +77,68 @@ pub(crate) fn closed(nodes: &str) -> String {
 
 pub(crate) fn font(glyphs: &[String]) -> Font {
     Font::load_from_string(&source(glyphs)).unwrap()
+}
+
+/// A manifest for [`source`] that builds `icons`, with some fields set to something else.
+pub(crate) fn manifest_json(changes: Value) -> Value {
+    let mut manifest = json!({
+        "source": "Icons.glyphs",
+        "axes": {
+            "FILL": { "min": 0, "default": 0, "max": 1, "map": [[0, 0], [1, 100]] },
+            "wght": {
+                "min": 400,
+                "default": 400,
+                "max": 700,
+                "stat": [
+                    { "name": "Regular", "value": 400, "linked": 700 },
+                    { "name": "Bold", "value": 700 },
+                ],
+            },
+        },
+        "targets": { "icons": { "output": "Icons.ttf" } },
+    });
+    let Value::Object(changes) = changes else {
+        panic!("expected an object, got {changes}");
+    };
+    manifest.as_object_mut().unwrap().extend(changes);
+    manifest
+}
+
+pub(crate) fn manifest(changes: Value) -> Manifest {
+    serde_json::from_value(manifest_json(changes)).unwrap()
+}
+
+/// Files in memory, by path.
+pub(crate) struct Memory(BTreeMap<PathBuf, String>);
+
+impl Memory {
+    pub(crate) fn new<const N: usize>(files: [(&str, String); N]) -> Self {
+        Self(files.map(|(path, text)| (path.into(), text)).into())
+    }
+}
+
+impl FileReader for Memory {
+    fn is_dir(&self, path: &Path) -> bool {
+        self.exists(path) && !self.0.contains_key(path)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.0.keys().any(|file| file.starts_with(path))
+    }
+
+    fn read_to_string(&self, path: &Path) -> io::Result<String> {
+        self.0
+            .get(path)
+            .cloned()
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    fn read_dir(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
+        Ok(self
+            .0
+            .keys()
+            .filter(|file| file.parent() == Some(dir))
+            .cloned()
+            .collect())
+    }
 }
