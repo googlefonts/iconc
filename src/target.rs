@@ -64,6 +64,21 @@ fn typed_name(glyph: &str) -> &str {
         .unwrap_or(glyph)
 }
 
+/// All spellings of an icon's name: `_10k` and `10k` mean the same icon in every file.
+fn spellings(name: &str) -> impl Iterator<Item = String> {
+    let typed = typed_name(name);
+    let is_digit = typed.starts_with(|c: char| c.is_ascii_digit());
+    (is_digit.then(|| format!("_{typed}")).into_iter()).chain([typed.to_owned()])
+}
+
+/// The glyph that the manifest calls `name`.
+fn find_glyph(glyphs: &TargetGlyphs, name: &str) -> Option<GlyphName> {
+    spellings(name).find_map(|name| {
+        let (glyph, _) = glyphs.get_key_value(name.as_str())?;
+        Some(glyph.clone())
+    })
+}
+
 impl TargetPlan {
     pub(crate) fn new(
         font: &Font,
@@ -91,7 +106,7 @@ impl TargetPlan {
 impl GlyphFilter {
     /// Whether this leaves out an icon or alias.
     fn excludes_name(&self, name: &str) -> bool {
-        self.exclude_glyphs.contains(name) || self.exclude_glyphs.contains(typed_name(name))
+        spellings(name).any(|name| self.exclude_glyphs.contains(&name))
     }
 
     /// Whether this leaves out `variant` of an `icon` that has `all_variants`.
@@ -112,7 +127,8 @@ fn filters<'a>(manifest: &'a Manifest, target: &'a Target) -> Vec<&'a GlyphFilte
     std::iter::once(&target.glyphs).chain(preset).collect()
 }
 
-/// The aliases that `target` does not leave out, with the glyphs of their icons.
+/// The aliases that `target` does not leave out, as people type them, with the glyphs of their
+/// icons.
 fn aliases<'a>(
     manifest: &'a Manifest,
     target: &Target,
@@ -121,12 +137,7 @@ fn aliases<'a>(
     let filters = filters(manifest, target);
     (manifest.aliases.iter())
         .filter(|(alias, _)| !filters.iter().any(|filter| filter.excludes_name(alias)))
-        .filter_map(|(alias, icon)| {
-            let is_digit = icon.starts_with(|c: char| c.is_ascii_digit());
-            let icon = format!("{}{icon}", if is_digit { "_" } else { "" });
-            let (glyph, _) = glyphs.get_key_value(icon.as_str())?;
-            Some((alias.as_str(), glyph.clone()))
-        })
+        .filter_map(|(alias, icon)| Some((typed_name(alias), find_glyph(glyphs, icon)?)))
         .collect()
 }
 
@@ -138,9 +149,7 @@ fn select_glyphs(
     codepoints: &CodepointMap,
 ) -> TargetGlyphs {
     let listed = |name: &str| {
-        let listed = codepoints
-            .get(name)
-            .or_else(|| codepoints.get(typed_name(name)))?;
+        let listed = spellings(name).find_map(|name| codepoints.get(&name))?;
         Some(listed.iter().map(|&codepoint| u32::from(codepoint)))
     };
     let drawn = |name: &str| Some(&font.glyphs.get(name)?.unicode).filter(|u| !u.is_empty());
@@ -156,7 +165,7 @@ fn select_glyphs(
         })
         .collect();
     for (alias, glyph) in aliases(manifest, target, &glyphs) {
-        if !glyphs.contains_key(alias)
+        if find_glyph(&glyphs, alias).is_none()
             && let Some(listed) = listed(alias)
         {
             glyphs[&glyph].codepoints.extend(listed);
@@ -212,8 +221,9 @@ fn ligatures(manifest: &Manifest, target: &Target, glyphs: &TargetGlyphs) -> Str
     let icons = (glyphs.iter())
         .filter(|(name, glyph)| !name.as_str().contains('.') && !glyph.is_text())
         .map(|(name, _)| (typed_name(name.as_str()), name.clone()));
-    let aliases = (aliases(manifest, target, glyphs).into_iter())
-        .filter(|(alias, _)| !manifest.codepoint_only_aliases.iter().any(|a| a == alias));
+    let aliases = (aliases(manifest, target, glyphs).into_iter()).filter(|(alias, _)| {
+        !(manifest.codepoint_only_aliases.iter()).any(|name| typed_name(name) == *alias)
+    });
 
     // An icon keeps its name when an alias claims it too.
     let mut ligatures: BTreeMap<String, String> = BTreeMap::new();
@@ -279,9 +289,9 @@ fn apply_rules(
 ) -> Option<VariableFeature> {
     let manual: Vec<(_, Substitutions)> = (manifest.rules.manual.values())
         .map(|rule| {
-            let subs = (rule.sub.iter())
-                .map(|(from, to)| (GlyphName::from(from.as_str()), GlyphName::from(to.as_str())))
-                .filter(|(from, to)| glyphs.contains_key(from) && glyphs.contains_key(to));
+            let subs = (rule.sub.iter()).filter_map(|(from, to)| {
+                Some((find_glyph(glyphs, from)?, find_glyph(glyphs, to)?))
+            });
             (conditions_on(axes, &rule.conditions, space), subs.collect())
         })
         .collect();
@@ -585,6 +595,76 @@ feature rlig {
 } rlig;
 "
         );
+    }
+
+    #[test]
+    fn treats_both_spellings_of_a_leading_digit_the_same() {
+        for (a, b) in [
+            ("10k", "10k"),
+            ("10k", "_10k"),
+            ("_10k", "10k"),
+            ("_10k", "_10k"),
+        ] {
+            let listed = CodepointMap::from([(b.to_owned(), vec!['\u{E002}'])]);
+            let plan = |icons: &[&str], changes| {
+                plan(
+                    &[&["one=1", "zero=0", "k=k"], icons].concat(),
+                    changes,
+                    &listed,
+                )
+            };
+            let aliases = json!({ a: "home" });
+            let excluding =
+                json!({ "icons": { "output": "Icons.ttf", "glyphs": { "exclude_glyphs": [b] } } });
+            // The icon that people get when they type `10k`, and the one with its codepoint.
+            for (icons, changes, typed, encoded) in [
+                (
+                    &["home"][..],
+                    json!({ "aliases": aliases }),
+                    "home;",
+                    "home",
+                ),
+                (
+                    &["home"],
+                    json!({ "aliases": aliases, "codepoint_only_aliases": [b] }),
+                    "",
+                    "home",
+                ),
+                (
+                    &["home"],
+                    json!({ "aliases": aliases, "targets": excluding }),
+                    "",
+                    "",
+                ),
+                // An icon keeps its name and codepoint when an alias claims them too.
+                (
+                    &["home", "_10k"],
+                    json!({ "aliases": aliases }),
+                    "_10k;",
+                    "_10k",
+                ),
+            ] {
+                let plan = plan(icons, changes);
+                let ligature = (plan.ligatures.lines())
+                    .find_map(|line| line.strip_prefix(r"  sub \one \zero \k by \"));
+                assert_eq!(ligature.unwrap_or_default(), typed);
+                let found: Vec<&str> = (plan.glyphs.iter())
+                    .filter(|(_, glyph)| glyph.codepoints.contains(&0xE002))
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                assert_eq!(found.join(" "), encoded);
+            }
+
+            let fill = json!({ "if": { "wght": [600, null] }, "sub": { a: format!("{b}.fill") } });
+            let plan = plan(
+                &["_10k", "_10k.fill"],
+                json!({ "rules": { "manual": { "fill": fill } } }),
+            );
+            assert_eq!(
+                describe(&plan.variations.unwrap().rules[0]),
+                "wght 600..: _10k > _10k.fill"
+            );
+        }
     }
 
     #[test]

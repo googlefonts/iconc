@@ -86,7 +86,7 @@ The names of the glyphs in the source say what they are for:
 - `home.fill` is the variant `fill` of this icon. The manifest decides whether a
   font has it, and when it replaces the icon.
 - `_10k` is the icon that people type as `10k`, because glyph names cannot start
-  with a digit.
+  with a digit. The manifest and the codepoints file can use both names.
 - Glyphs with a codepoint below `U+0100`, like letters, digits, and the
   underscore, are the characters to type names with.
 
