@@ -107,13 +107,9 @@ impl InMemoryFontSource {
             &resolved[default_idx],
         )
         .map_err(wrap_ir)?;
-        let global_metrics = build_global_metrics(
-            &resolved,
-            master_order.len(),
-            &static_metadata.axes,
-            static_metadata.units_per_em,
-        )
-        .map_err(wrap_ir)?;
+        let global_metrics =
+            build_global_metrics(source, &resolved, master_order.len(), &static_metadata.axes)
+                .map_err(wrap_ir)?;
         let glyph_order = build_glyph_order(&source.glyph_order, &glyph_specs);
         let features = if fea_content.is_empty() {
             FeatureSources::default()

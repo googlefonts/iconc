@@ -5,7 +5,6 @@ use crate::error::{Error, Result};
 use crate::pipeline::CloneTargetSpec;
 use font_types::{NameId, Tag};
 use read_fonts::{FontRef, TableProvider};
-use std::borrow::Cow;
 use std::path::Path;
 use write_fonts::FontBuilder;
 use write_fonts::from_obj::ToOwnedTable;
@@ -262,15 +261,10 @@ fn rewrite_unique_id(
     rreplace_best(raw)
 }
 
-/// Matches `fontir`'s `normalize_for_postscript(..., false)`: keeps printable ASCII `0x21..=0x7E`
-/// excluding whitespace and PostScript delimiters `[](){}<>/%`.
-fn normalize_for_postscript(s: &str) -> Cow<'_, str> {
-    let is_valid = |c: char| c.is_ascii_graphic() && !"[](){}<>/%".contains(c);
-    if s.chars().all(is_valid) {
-        Cow::Borrowed(s)
-    } else {
-        Cow::Owned(s.chars().filter(|&c| is_valid(c)).collect())
-    }
+fn normalize_for_postscript(s: &str) -> String {
+    let mut out = s.to_owned();
+    fontir::ir::normalize_for_postscript(&mut out, false);
+    out
 }
 
 fn is_pure_family_name_id(id: NameId) -> bool {
