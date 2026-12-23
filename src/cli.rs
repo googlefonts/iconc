@@ -45,7 +45,7 @@ pub struct CliArgs {
     pub codepoints: Option<PathBuf>,
 
     /// Cubic-to-quadratic curve conversion mode (`fontc` default, or `builtin` for legacy parity).
-    #[arg(long = "tt-curves", value_name = "MODE", default_value_t)]
+    #[arg(long = "tt-curves", value_enum, value_name = "MODE", default_value_t)]
     pub tt_curves: CurveMode,
 
     /// Optional Rayon worker thread count override.

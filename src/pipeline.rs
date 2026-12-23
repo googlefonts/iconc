@@ -8,6 +8,7 @@ use crate::features::{
 use crate::ir_source::{
     FontSourceBuildArgs, InMemoryFontSource, InMemoryGlyphSpec, MasterGlyphPool,
 };
+use crate::outline::{CurveMode, Outline, has_ignored_parts};
 use crate::remove_axis::{collect_dropped_axis_orphans, remove_axis_in_memory};
 use crate::space::{
     FontSpace, SpaceRule, parse_conditions, parse_tag, populate_space_from_source, to_ir_axes,
@@ -17,7 +18,6 @@ use crate::synth::{
     SynthScratch, build_synth_variation_plan, execute_schedule_for_masters,
     prepare_synth_space_in_memory,
 };
-use crate::tt_convert::{CurveHandling, CurveMode, convert_glyph_masters};
 use fontdrasil::coords::DesignLocation;
 use fontdrasil::types::Tag;
 use fontir::ir::GlyphInstance;
@@ -60,20 +60,13 @@ pub(crate) struct BuildPlan {
 
 struct ProcessedGlyph {
     masters: Vec<Option<GlyphInstance>>,
-    curve_handling: Option<CurveHandling>,
-}
-
-#[derive(Default)]
-struct PoolStats {
-    glyphs_processed: usize,
-    curves_quadratic: usize,
-    curves_cubic: usize,
+    processed: bool,
 }
 
 struct LoadedMasterPool {
     total_masters: usize,
     glyph_pool: Arc<MasterGlyphPool>,
-    stats: PoolStats,
+    glyphs_processed: usize,
 }
 
 struct CompiledJob {
@@ -140,15 +133,12 @@ where
         &t_total,
         "POOL",
         &format!(
-            "Loaded {} masters + synthesized {} masters across {}/{} glyphs in {:.2}s \
-             (curves: {} quadratic, {} cubic for fontc)",
+            "Loaded {} masters + synthesized {} masters across {}/{} glyphs in {:.2}s",
             num_authored,
             synth_locs.len(),
-            loaded.stats.glyphs_processed,
+            loaded.glyphs_processed,
             source.glyph_order.len(),
             t_pool.elapsed().as_secs_f64(),
-            loaded.stats.curves_quadratic,
-            loaded.stats.curves_cubic,
         ),
     );
 
@@ -224,6 +214,20 @@ fn load_and_synthesize_master_pool(
         )?)
     };
 
+    let mut ignored: Vec<&str> = font
+        .glyph_order
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| needed_glyphs[idx])
+        .filter_map(|(_, name)| font.glyphs.get(name.as_str()))
+        .filter(|glyph| has_ignored_parts(glyph))
+        .map(|glyph| glyph.name.as_str())
+        .collect();
+    if !ignored.is_empty() {
+        ignored.sort_unstable();
+        log::warn!("open paths and alternate layers are left out: {ignored:?}");
+    }
+
     let processed: Vec<ProcessedGlyph> = font
         .glyph_order
         .par_iter()
@@ -232,11 +236,28 @@ fn load_and_synthesize_master_pool(
             if !needed_glyphs[idx] {
                 return Ok(ProcessedGlyph {
                     masters: Vec::new(),
-                    curve_handling: None,
+                    processed: false,
                 });
             }
-            let (mut masters, curve_handling) =
-                convert_glyph_masters(font, glyph_name.as_str(), master_order, curve_mode)?;
+            let glyph = font.glyphs.get(glyph_name.as_str()).ok_or_else(|| {
+                Error::InvalidConfig(format!(
+                    "Glyph '{glyph_name}' listed in glyph order not found in glyphs"
+                ))
+            })?;
+            let outlines = Outline::read(font, glyph, curve_mode)?;
+            let mut masters: Vec<Option<GlyphInstance>> = master_order
+                .iter()
+                .map(|&src_m| {
+                    outlines[src_m]
+                        .as_ref()
+                        .map(|outline| {
+                            outline.to_ir().map_err(|e| {
+                                Error::Parse(format!("invalid path in '{glyph_name}': {e}"))
+                            })
+                        })
+                        .transpose()
+                })
+                .collect::<Result<_>>()?;
             if let Some(synth) = synth_plan.as_ref() {
                 let synth_masters =
                     execute_schedule_for_masters(synth, glyph_name.as_str(), &masters, scratch)?;
@@ -245,25 +266,17 @@ fn load_and_synthesize_master_pool(
             }
             Ok(ProcessedGlyph {
                 masters,
-                curve_handling: Some(curve_handling),
+                processed: true,
             })
         })
         .collect::<Result<_>>()?;
 
-    let stats = processed.iter().filter_map(|p| p.curve_handling).fold(
-        PoolStats::default(),
-        |acc, handling| PoolStats {
-            glyphs_processed: acc.glyphs_processed + 1,
-            curves_quadratic: acc.curves_quadratic
-                + usize::from(matches!(handling, CurveHandling::Quadratic)),
-            curves_cubic: acc.curves_cubic + usize::from(matches!(handling, CurveHandling::Cubic)),
-        },
-    );
+    let glyphs_processed = processed.iter().filter(|p| p.processed).count();
     let glyph_pool: MasterGlyphPool = processed.into_iter().map(|p| p.masters).collect();
     Ok(LoadedMasterPool {
         total_masters,
         glyph_pool: Arc::new(glyph_pool),
-        stats,
+        glyphs_processed,
     })
 }
 

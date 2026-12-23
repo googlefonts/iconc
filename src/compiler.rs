@@ -9,10 +9,10 @@ use crate::manifest::{
     SourceConfig, TargetConfig, is_blank_path, project_glyphs, resolve_target_projection,
 };
 use crate::nam::{CodepointMap, is_alias_excluded};
+use crate::outline::CurveMode;
 use crate::pipeline::{self, BuildPlan, FontTargetSpec};
 use crate::space::{FontSpace, parse_axis_mappings, parse_manual_rules};
 use crate::split_glyph_base;
-use crate::tt_convert::CurveMode;
 use fontdrasil::types::GlyphName;
 use glyphs_reader::Font;
 use regex::RegexSet;
