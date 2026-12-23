@@ -2,7 +2,7 @@
 
 use crate::codepoints::CodepointsParser;
 use crate::files::{Files, at};
-use crate::{Compiler, CurveMode, Result};
+use crate::{Compiler, Result};
 use clap::Parser;
 use glyphs_reader::FileReader;
 use std::fs;
@@ -37,10 +37,6 @@ pub struct CliArgs {
     /// Codepoints file to use instead of the one in the manifest.
     #[arg(long, value_name = "PATH")]
     pub codepoints: Option<PathBuf>,
-
-    /// How cubic curves become quadratic.
-    #[arg(long, value_enum, default_value_t)]
-    pub tt_curves: CurveMode,
 }
 
 impl CliArgs {
@@ -81,7 +77,6 @@ impl CliArgs {
             targets: self.targets,
             source: self.source,
             codepoints,
-            curve_mode: self.tt_curves,
             files,
             parse_codepoints,
         };

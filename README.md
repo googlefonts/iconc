@@ -64,15 +64,7 @@ iconc [OPTIONS] <MANIFEST>...
   -o, --output-dir <DIR>    Directory for the fonts [default: build]
   -i, --source <PATH>       Glyphs source to use instead of the one in the manifest
       --codepoints <PATH>   Codepoints file to use instead of the one in the manifest
-      --tt-curves <MODE>    How cubic curves become quadratic [default: fontc]
 ```
-
-`--tt-curves` is `fontc` or `builtin`:
-
-- `fontc` leaves cubic curves to `fontc`, which uses the cu2qu algorithm.
-- `builtin` rounds outlines to whole units first, keeps end tangents, and uses
-  fewer points. The curves stay close to those that a source editor converts,
-  which helps to move existing fonts to `fontc`.
 
 Two environment variables are useful too: `RAYON_NUM_THREADS` limits the threads
 of each font, of which two are built at a time. `SOURCE_DATE_EPOCH` makes builds
