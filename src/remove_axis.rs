@@ -2,8 +2,8 @@
 
 use crate::error::{Error, Result};
 use crate::space::{AxisConfig, FontSpace, axis_default_design_coord};
-use font_types::Tag;
 use fontdrasil::coords::DesignLocation;
+use fontdrasil::types::Tag;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;

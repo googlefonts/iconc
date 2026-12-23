@@ -1,9 +1,8 @@
 //! Tag-keyed variable axis space model and `fontdrasil`/`fontir` conversion helpers.
 
 use crate::error::{Error, Result};
-use font_types::Tag;
 use fontdrasil::coords::{CoordConverter, DesignCoord, DesignLocation, UserCoord};
-use fontdrasil::types::{Axes, Axis as IrAxis, GlyphName};
+use fontdrasil::types::{Axes, Axis as IrAxis, GlyphName, Tag};
 use fontir::error::Error as IrError;
 use fontir::ir::{Condition, ConditionSet, Rule as IrRule, Substitution, VariableFeature};
 use glyphs_reader::{Axis as GlyphsAxis, Font, FontMaster, InstanceType};

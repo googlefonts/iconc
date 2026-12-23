@@ -1,7 +1,7 @@
 use iconc::{CompileOptions, Compiler, CurveMode, Error};
-use read_fonts::types::{GlyphId, GlyphId16, NameId, Tag};
-use read_fonts::{FontRef, TableProvider};
 use std::path::{Path, PathBuf};
+use write_fonts::read::types::{GlyphId, GlyphId16, NameId, Tag};
+use write_fonts::read::{FontRef, TableProvider};
 
 fn square_layer(id: &str, inset: f64) -> String {
     let far = 960.0 - inset;
@@ -518,12 +518,12 @@ fn test_variation_model_synthesis_end_to_end() {
 }
 
 #[test]
-fn test_prep_gasp_mvar_metadata_and_first_class_clone_of() {
+fn test_prep_gasp_mvar_and_metadata() {
     let tmp = tempfile::tempdir().expect("tempdir");
     // Varying ascender across masters verifies MVAR is preserved when metrics genuinely vary,
     // and `panose` customParameter in source fontinfo is forwarded to OS/2.
     write_minimal_glyphs_file(&tmp.path().join("sources/Test.glyphs"), 980, false, true);
-    let manifest_path = tmp.path().join("configs/clones.json");
+    let manifest_path = tmp.path().join("configs/meta.json");
     std::fs::create_dir_all(manifest_path.parent().unwrap()).expect("mkdir configs");
     std::fs::write(
         &manifest_path,
@@ -539,7 +539,7 @@ fn test_prep_gasp_mvar_metadata_and_first_class_clone_of() {
     }},
     "alt": {{
       "output": "OUT/AltIcons[wght].ttf",
-      "clone_of": "main",
+      "drop_axes": ["FILL"],
       "family_name": "Alt Icons"
     }}
   }}
@@ -557,11 +557,11 @@ fn test_prep_gasp_mvar_metadata_and_first_class_clone_of() {
                 ..CompileOptions::default()
             })
             .compile()
-            .expect("compile clone_of test")
+            .expect("compile metadata test")
     };
 
     // Unconditional prep & gasp (when source has no gasp Table), MVAR emitted for varying metrics,
-    // source PANOSE & name properties forwarded, and `;fontc ` kept on base & clone.
+    // source PANOSE & name properties forwarded, and `;fontc ` kept on both targets.
     let fonts = compile_targets(vec![]);
     assert_eq!(fonts.len(), 2);
     let base = fonts
@@ -634,15 +634,16 @@ fn test_prep_gasp_mvar_metadata_and_first_class_clone_of() {
             .any(|s| s.contains("AltIcons"))
     );
 
-    // Selecting ONLY the clone target emits only the clone (and bit-identical to the paired build).
-    let clone_only = compile_targets(vec!["alt".to_owned()]);
-    assert_eq!(clone_only.len(), 1);
-    assert_eq!(clone_only[0].label, "alt");
+    // Selecting ONLY the alternate target emits only that target.
+    let alt_only = compile_targets(vec!["alt".to_owned()]);
+    assert_eq!(alt_only.len(), 1);
+    assert_eq!(alt_only[0].label, "alt");
+    assert_eq!(alt_only[0].output_path, Path::new("OUT/AltIcons[wght].ttf"));
+    let alt_only_ref = FontRef::new(&alt_only[0].bytes).expect("parse alt only");
     assert_eq!(
-        clone_only[0].output_path,
-        Path::new("OUT/AltIcons[wght].ttf")
+        name_strings(&alt_only_ref, NameId::FAMILY_NAME),
+        name_strings(&clone_ref, NameId::FAMILY_NAME)
     );
-    assert_eq!(clone_only[0].bytes, clone.bytes);
 }
 
 #[test]
@@ -891,7 +892,7 @@ fn test_list_targets_target_filtering_and_validation() {
   "source": "../sources/A.glyphspackage",
   "targets": {
     "a": { "output": "OUT/A.ttf" },
-    "a-clone": { "output": "OUT/AClone.ttf", "clone_of": "a", "family_name": "A Clone" }
+    "a-alt": { "output": "OUT/AAlt.ttf", "family_name": "A Alt" }
   }
 }"#,
     )
@@ -915,9 +916,7 @@ fn test_list_targets_target_filtering_and_validation() {
         .expect("list_targets");
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].id, "a");
-    assert_eq!(listed[0].clone_of, None);
-    assert_eq!(listed[1].id, "a-clone");
-    assert_eq!(listed[1].clone_of.as_deref(), Some("a"));
+    assert_eq!(listed[1].id, "a-alt");
 
     // Unknown target ID fails fast before reading any font source.
     let err = Compiler::new([m1.clone()])

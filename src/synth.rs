@@ -3,9 +3,8 @@
 
 use crate::error::{Error, Result};
 use crate::space::{FontSpace, SourceLocation, normalize_mappings_for_space};
-use font_types::Tag;
 use fontdrasil::coords::{DesignLocation, NormalizedCoord, NormalizedLocation};
-use fontdrasil::types::Axes;
+use fontdrasil::types::{Axes, Tag};
 use fontdrasil::variations::{RoundingBehaviour, VariationModel};
 use fontir::ir;
 use kurbo::{BezPath, PathEl, Point};
