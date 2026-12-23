@@ -18,7 +18,6 @@ pub(crate) mod ir_source;
 pub(crate) mod manifest;
 pub(crate) mod nam;
 pub(crate) mod pipeline;
-pub(crate) mod postprocess;
 pub(crate) mod remove_axis;
 pub(crate) mod space;
 pub(crate) mod synth;

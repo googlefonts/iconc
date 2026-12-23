@@ -9,7 +9,7 @@ use crate::manifest::{
     SourceConfig, TargetConfig, is_blank_path, project_glyphs, resolve_target_projection,
 };
 use crate::nam::{CodepointMap, is_alias_excluded};
-use crate::pipeline::{self, BuildPlan, CloneTargetSpec, FontTargetSpec};
+use crate::pipeline::{self, BuildPlan, FontTargetSpec};
 use crate::space::{FontSpace, parse_axis_mappings, parse_manual_rules};
 use crate::split_glyph_base;
 use crate::tt_convert::CurveMode;
@@ -17,7 +17,7 @@ use fontdrasil::types::GlyphName;
 use glyphs_reader::Font;
 use regex::RegexSet;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,7 +35,6 @@ pub struct BuiltFont {
 pub struct TargetInfo {
     pub id: String,
     pub output: PathBuf,
-    pub clone_of: Option<String>,
     pub source: PathBuf,
 }
 
@@ -75,8 +74,8 @@ impl Default for CompileOptions {
 
 /// High-level compiler for one or more unified JSON source manifests.
 ///
-/// Each manifest groups all output variable fonts and `clone_of` rename clones sharing a single
-/// `.glyphspackage` source so the source is loaded and synthesized once.
+/// Each manifest groups all output variable fonts sharing a single `.glyphspackage` source so
+/// the source is loaded and synthesized once.
 pub struct Compiler<'a> {
     inputs: Vec<PathBuf>,
     options: CompileOptions,
@@ -125,7 +124,6 @@ impl<'a> Compiler<'a> {
                 manifest.targets.iter().map(move |(id, target)| TargetInfo {
                     id: id.clone(),
                     output: target.output.clone(),
-                    clone_of: target.clone_of.clone(),
                     source: source_path.to_path_buf(),
                 })
             })
@@ -348,27 +346,6 @@ fn build_plan_for_manifest(
         rules: manual_rules,
     };
 
-    let mut clones_by_base: HashMap<&str, Vec<CloneTargetSpec>> = HashMap::new();
-    for (id, target) in &manifest.targets {
-        if let Some(base_id) = target.clone_of.as_deref()
-            && selected.is_none_or(|s| s.contains(id.as_str()))
-        {
-            clones_by_base
-                .entry(base_id)
-                .or_default()
-                .push(CloneTargetSpec {
-                    label: id.clone(),
-                    output_path: join_output_path(output_dir, &target.output),
-                    family_name: target
-                        .family_name
-                        .as_deref()
-                        .unwrap_or_default()
-                        .trim()
-                        .to_owned(),
-                });
-        }
-    }
-
     let loaded_codepoints = if override_codepoints.is_some() {
         None
     } else if let Some(p) = manifest.codepoints.as_deref() {
@@ -403,13 +380,8 @@ fn build_plan_for_manifest(
     let targets = manifest
         .targets
         .iter()
-        .filter(|(_, target)| target.clone_of.is_none())
-        .filter_map(|(id, target)| {
-            let emit_base = selected.is_none_or(|s| s.contains(id.as_str()));
-            let clones = clones_by_base.remove(id.as_str()).unwrap_or_default();
-            (emit_base || !clones.is_empty()).then_some((id.as_str(), target, emit_base, clones))
-        })
-        .map(|(id, target, emit_base, clones)| ctx.build_target_spec(id, target, emit_base, clones))
+        .filter(|(id, _)| selected.is_none_or(|s| s.contains(id.as_str())))
+        .map(|(id, target)| ctx.build_target_spec(id, target))
         .collect::<Result<Vec<_>>>()?;
 
     let auto_rules = manifest
@@ -484,13 +456,7 @@ impl TargetPlanContext<'_> {
         })
     }
 
-    fn build_target_spec(
-        &self,
-        id: &str,
-        target: &TargetConfig,
-        emit_base: bool,
-        clones: Vec<CloneTargetSpec>,
-    ) -> Result<FontTargetSpec> {
+    fn build_target_spec(&self, id: &str, target: &TargetConfig) -> Result<FontTargetSpec> {
         let projection = resolve_target_projection(target, &self.manifest.presets);
         let projected = project_glyphs(&self.source.glyph_order, &projection)?;
         let has_aliases = self
@@ -543,7 +509,6 @@ impl TargetPlanContext<'_> {
         Ok(FontTargetSpec {
             label: id.to_owned(),
             output_path: join_output_path(self.output_dir, &target.output),
-            emit_base,
             drop_axes: target.drop_axes.clone(),
             glyphs,
             excluded_glyphs,
@@ -554,7 +519,6 @@ impl TargetPlanContext<'_> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
-            clones,
         })
     }
 }
@@ -621,41 +585,6 @@ versionMajor = 1;
 versionMinor = 0;
 }"#;
         Font::load_from_string(plist).expect("parse tiny font")
-    }
-
-    #[test]
-    fn build_plan_selects_clone_without_emitting_base() {
-        let manifest: SourceConfig = serde_json::from_str(
-            r#"{
-  "source": "tiny.glyphs",
-  "axes": [
-    { "tag": "FILL", "name": "Fill", "min": 0, "default": 0, "max": 1, "map": [[0, 0], [1, 100]] },
-    { "tag": "wght", "name": "Weight", "min": 400, "default": 400, "max": 700, "map": [[400, 80], [700, 126]] }
-  ],
-  "targets": {
-    "base": { "output": "OUT/Base.ttf" },
-    "alias": { "clone_of": "base", "family_name": "Alias Icons", "output": "OUT/Alias.ttf" }
-  }
-}"#,
-        )
-        .unwrap();
-        let selected = HashSet::from(["alias"]);
-        let plan = build_plan_for_manifest(
-            &tiny_font(),
-            &manifest,
-            Some(&selected),
-            &CompileOptions::default(),
-            None,
-            None,
-            &StdFileProvider,
-            None,
-        )
-        .unwrap();
-        assert_eq!(plan.targets.len(), 1);
-        assert!(!plan.targets[0].emit_base);
-        assert_eq!(plan.targets[0].clones.len(), 1);
-        assert_eq!(plan.targets[0].clones[0].label, "alias");
-        assert_eq!(plan.targets[0].clones[0].family_name, "Alias Icons");
     }
 
     #[test]

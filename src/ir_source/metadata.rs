@@ -1,7 +1,6 @@
 //! Static metadata, naming, glyph order, `STAT`, named instances, and global metrics IR builders.
 
 use super::{InMemoryGlyphSpec, ResolvedSource};
-use crate::postprocess::is_family_derived_name_id;
 use crate::space::{AxisConfig, FontSpace, to_ir_variations};
 use fontdrasil::coords::{DesignLocation, NormalizedLocation, UserCoord, UserLocation};
 use fontdrasil::types::{Axes, Axis, GlyphName};
@@ -184,6 +183,19 @@ fn build_stat_labels(cfg_axis: &AxisConfig, axis: &Axis) -> Vec<AxisValueLabel> 
             })
         })
         .collect()
+}
+
+fn is_family_derived_name_id(id: NameId) -> bool {
+    matches!(
+        id,
+        NameId::FAMILY_NAME
+            | NameId::UNIQUE_ID
+            | NameId::FULL_NAME
+            | NameId::POSTSCRIPT_NAME
+            | NameId::TYPOGRAPHIC_FAMILY_NAME
+            | NameId::WWS_FAMILY_NAME
+            | NameId::VARIATIONS_POSTSCRIPT_NAME_PREFIX
+    )
 }
 
 fn build_names(

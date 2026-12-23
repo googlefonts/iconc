@@ -8,7 +8,6 @@ use crate::features::{
 use crate::ir_source::{
     FontSourceBuildArgs, InMemoryFontSource, InMemoryGlyphSpec, MasterGlyphPool,
 };
-use crate::postprocess::finalize_font_and_clones;
 use crate::remove_axis::{collect_dropped_axis_orphans, remove_axis_in_memory};
 use crate::space::{
     FontSpace, SpaceRule, parse_conditions, parse_tag, populate_space_from_source, to_ir_axes,
@@ -19,8 +18,8 @@ use crate::synth::{
     prepare_synth_space_in_memory,
 };
 use crate::tt_convert::{CurveHandling, CurveMode, convert_glyph_masters};
-use font_types::Tag;
 use fontdrasil::coords::DesignLocation;
+use fontdrasil::types::Tag;
 use fontir::ir::GlyphInstance;
 use glyphs_reader::Font;
 use rayon::prelude::*;
@@ -30,29 +29,23 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
+use write_fonts::FontBuilder;
+use write_fonts::read::FontRef;
 
-/// First-class `name`-table rename clone emitted directly from a compiled base target's bytes
-/// without re-running `fontc`.
-#[derive(Clone, Debug)]
-pub(crate) struct CloneTargetSpec {
-    pub label: String,
-    pub output_path: PathBuf,
-    pub family_name: String,
-}
+/// `PUSHW 511, SCANCTRL, PUSHB 4, SCANTYPE`: keeps thin strokes from breaking up at small sizes.
+/// Same as `gftools fix-nonhinting`.
+const UNHINTED_PREP: [u8; 7] = [0xB8, 0x01, 0xFF, 0x85, 0xB0, 0x04, 0x8D];
 
-/// Specification for one compiled output variable font plus any rename clones derived from it.
+/// Specification for one compiled output variable font.
 #[derive(Clone, Debug)]
 pub(crate) struct FontTargetSpec {
     pub label: String,
     pub output_path: PathBuf,
-    /// When `false`, the base target is compiled only to feed `clones` and is not emitted itself.
-    pub emit_base: bool,
     pub drop_axes: Vec<String>,
     pub glyphs: Vec<InMemoryGlyphSpec>,
     pub excluded_glyphs: HashSet<String>,
     pub exclude_regex: Option<RegexSet>,
     pub family_name: Option<String>,
-    pub clones: Vec<CloneTargetSpec>,
 }
 
 /// Complete multi-target compilation plan for one loaded source font.
@@ -86,11 +79,9 @@ struct LoadedMasterPool {
 struct CompiledJob {
     label: String,
     output_path: PathBuf,
-    emit_base: bool,
     add_nonhinting_prep: bool,
     is_full_axis: bool,
     ir_source: InMemoryFontSource,
-    clones: Vec<CloneTargetSpec>,
 }
 
 /// Compiles all targets in `plan` from `source` purely in memory, invoking `on_font` **on the
@@ -288,13 +279,11 @@ fn prepare_target_job(
     let FontTargetSpec {
         label,
         output_path,
-        emit_base,
         drop_axes: raw_drop_axes,
         mut glyphs,
         excluded_glyphs,
         exclude_regex,
         family_name,
-        clones,
     } = target;
 
     let mut target_space = base_space.clone();
@@ -406,11 +395,9 @@ fn prepare_target_job(
     Ok(CompiledJob {
         label,
         output_path,
-        emit_base,
         add_nonhinting_prep: !crate::ir_source::metadata::has_effective_gasp(source),
         is_full_axis,
         ir_source,
-        clones,
     })
 }
 
@@ -440,9 +427,7 @@ where
 
     if concurrency == 1 {
         for job in jobs {
-            for font in run_single_job(job, t_total)? {
-                on_font(font)?;
-            }
+            on_font(run_single_job(job, t_total)?)?;
         }
         return Ok(());
     }
@@ -462,14 +447,12 @@ where
                             break;
                         };
                         match run_single_job(job, t_total) {
-                            Ok(fonts) => {
-                                for font in fonts {
-                                    if cancelled_ref.load(Ordering::Acquire)
-                                        || worker_tx.send(Ok(font)).is_err()
-                                    {
-                                        cancelled_ref.store(true, Ordering::Release);
-                                        return;
-                                    }
+                            Ok(font) => {
+                                if cancelled_ref.load(Ordering::Acquire)
+                                    || worker_tx.send(Ok(font)).is_err()
+                                {
+                                    cancelled_ref.store(true, Ordering::Release);
+                                    return;
                                 }
                             }
                             Err(err) => {
@@ -502,55 +485,51 @@ where
     })
 }
 
-fn run_single_job(job: CompiledJob, t_total: &Instant) -> Result<Vec<BuiltFont>> {
+fn run_single_job(job: CompiledJob, t_total: &Instant) -> Result<BuiltFont> {
     let CompiledJob {
         label,
         output_path,
-        emit_base,
         add_nonhinting_prep,
         ir_source,
-        clones,
         ..
     } = job;
 
     let t_fc = Instant::now();
-    let raw_bytes = fontc::generate_font(Box::new(ir_source), fontc::Options::default())
+    let mut bytes = fontc::generate_font(Box::new(ir_source), fontc::Options::default())
         .map_err(|err| Error::Fontc(format!("{}: {err}", output_path.display())))?;
     let fontc_secs = t_fc.elapsed().as_secs_f64();
 
     let t_post = Instant::now();
-    let built = finalize_font_and_clones(
-        &raw_bytes,
-        &label,
-        &output_path,
-        emit_base,
-        add_nonhinting_prep,
-        &clones,
-    )?;
+    if add_nonhinting_prep {
+        let font = FontRef::new(&bytes)
+            .map_err(|err| Error::Fontc(format!("{}: {err}", output_path.display())))?;
+        bytes = FontBuilder::new()
+            .add_raw(Tag::new(b"prep"), &UNHINTED_PREP)
+            .copy_missing_tables(font)
+            .build();
+    }
     let post_secs = t_post.elapsed().as_secs_f64();
 
-    let primary = built
-        .iter()
-        .find(|f| f.output_path == output_path)
-        .or_else(|| built.first());
-    let fname = primary
-        .and_then(|f| f.output_path.file_name())
+    let fname = output_path
+        .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(&label);
-    let log_label = primary.map_or(label.as_str(), |f| f.label.as_str());
-    let base_bytes = primary.map_or(raw_bytes.len(), |f| f.bytes.len());
     log_step(
         t_total,
-        log_label,
+        &label,
         &format!(
             "Built {} ({:.1} MB) — fontc={:.2}s, post={:.3}s",
             fname,
-            base_bytes as f64 / (1024.0 * 1024.0),
+            bytes.len() as f64 / (1024.0 * 1024.0),
             fontc_secs,
             post_secs,
         ),
     );
-    Ok(built)
+    Ok(BuiltFont {
+        label,
+        output_path,
+        bytes,
+    })
 }
 
 fn log_step(t_total: &Instant, tag: &str, message: &str) {

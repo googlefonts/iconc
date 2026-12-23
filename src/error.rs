@@ -55,13 +55,4 @@ impl Error {
             source,
         }
     }
-
-    /// Constructs an [`Error::FontTable`] associated with `path`.
-    #[must_use]
-    pub(crate) fn font_table(path: impl Into<PathBuf>, message: impl Into<String>) -> Self {
-        Self::FontTable {
-            path: path.into(),
-            message: message.into(),
-        }
-    }
 }

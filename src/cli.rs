@@ -102,12 +102,7 @@ impl CliArgs {
         {
             Ok(targets) => {
                 for t in targets {
-                    match t.clone_of {
-                        Some(base) => {
-                            println!("{} -> {} (clone_of: {base})", t.id, t.output.display());
-                        }
-                        None => println!("{} -> {}", t.id, t.output.display()),
-                    }
+                    println!("{} -> {}", t.id, t.output.display());
                 }
                 ExitCode::SUCCESS
             }
@@ -277,7 +272,7 @@ mod tests {
     #[test]
     fn cli_run_supports_list_target_filter_and_codepoints_flag() {
         use iconc::StdFileProvider;
-        use read_fonts::{FontRef, TableProvider};
+        use write_fonts::read::{FontRef, TableProvider};
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let src_path = tmp.path().join("sources/Cli.glyphs");

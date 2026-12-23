@@ -38,21 +38,16 @@ pub(crate) struct TargetPreset {
     pub exclude_siblings: Vec<SiblingExclusion>,
 }
 
-/// One named output target inside a [`SourceConfig`] manifest — either a compiled variable font
-/// or a first-class `clone_of` rename clone of another target in the same manifest.
+/// One named output target inside a [`SourceConfig`] manifest.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TargetConfig {
     /// Relative output `.ttf` path under `output_dir` (e.g. `"MyIcons[wght].ttf"`).
     pub output: PathBuf,
-    /// Optional target ID in the same manifest to clone directly from compiled bytes (rewriting
-    /// family/PostScript `name` records without re-running `fontc`).
-    #[serde(default)]
-    pub clone_of: Option<String>,
     /// Optional preset name from `SourceConfig::presets`.
     #[serde(default)]
     pub preset: Option<String>,
-    /// Optional family-name override written to OpenType `name` records (required for `clone_of`).
+    /// Optional family-name override written to OpenType `name` records.
     #[serde(default)]
     pub family_name: Option<String>,
     /// Axis tags to pin to default and drop before compiling this target (e.g. `["ROND"]`).
@@ -73,19 +68,8 @@ pub(crate) struct TargetConfig {
     pub exclude_siblings: Vec<SiblingExclusion>,
 }
 
-impl TargetConfig {
-    fn has_non_clone_overrides(&self) -> bool {
-        self.preset.is_some()
-            || !self.drop_axes.is_empty()
-            || !self.exclude.is_empty()
-            || !self.exclude_glyphs.is_empty()
-            || !self.rename.is_empty()
-            || !self.exclude_siblings.is_empty()
-    }
-}
-
 /// Unified declarative manifest for one `.glyphspackage` (or `.glyphs`) source and all output
-/// variable fonts (and rename clones) built from it.
+/// variable fonts built from it.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SourceConfig {
@@ -174,35 +158,7 @@ impl SourceConfig {
     }
 
     fn validate_target(&self, id: &str, target: &TargetConfig, path: &Path) -> Result<()> {
-        if let Some(base_id) = target.clone_of.as_deref() {
-            let Some(base) = self.targets.get(base_id) else {
-                return Err(Error::InvalidConfig(format!(
-                    "Target '{id}' sets clone_of='{base_id}', which does not exist in {}",
-                    path.display()
-                )));
-            };
-            if base.clone_of.is_some() {
-                return Err(Error::InvalidConfig(format!(
-                    "Target '{id}' cannot clone_of '{base_id}', which is itself a clone"
-                )));
-            }
-            if target
-                .family_name
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or_default()
-                .is_empty()
-            {
-                return Err(Error::InvalidConfig(format!(
-                    "Clone target '{id}' must specify a non-empty 'family_name'"
-                )));
-            }
-            if target.has_non_clone_overrides() {
-                return Err(Error::InvalidConfig(format!(
-                    "Clone target '{id}' cannot specify preset, drop_axes, or glyph filters"
-                )));
-            }
-        } else if let Some(preset_name) = target.preset.as_deref()
+        if let Some(preset_name) = target.preset.as_deref()
             && !self.presets.contains_key(preset_name)
         {
             return Err(Error::InvalidConfig(format!(
@@ -280,7 +236,7 @@ mod tests {
     use crate::fileio::StdFileProvider;
 
     #[test]
-    fn manifest_validation_rejects_bad_paths_clones_presets_and_duplicate_outputs() {
+    fn manifest_validation_rejects_bad_paths_presets_and_duplicate_outputs() {
         assert!(validate_relative_output_path(Path::new("OUT/MyIcons[wght].ttf")).is_ok());
         assert!(validate_relative_output_path(Path::new("../escape.ttf")).is_err());
         assert!(validate_relative_output_path(Path::new("/abs/file.ttf")).is_err());
@@ -303,10 +259,6 @@ mod tests {
                 r#"{"source":"a.glyphs","targets":{"a":{"output":"OUT/Same.ttf"},"b":{"output":"OUT/Same.ttf"}}}"#,
             ),
             (
-                "clone_chain.json",
-                r#"{"source":"a.glyphs","targets":{"a":{"output":"OUT/A.ttf"},"b":{"clone_of":"a","family_name":"B","output":"OUT/B.ttf"},"c":{"clone_of":"b","family_name":"C","output":"OUT/C.ttf"}}}"#,
-            ),
-            (
                 "bad_preset.json",
                 r#"{"source":"a.glyphs","targets":{"a":{"preset":"missing","output":"OUT/A.ttf"}}}"#,
             ),
@@ -325,10 +277,6 @@ mod tests {
             (
                 "blank_codepoints.json",
                 r#"{"source":"a.glyphs","codepoints":"   ","targets":{"a":{"output":"OUT/A.ttf"}}}"#,
-            ),
-            (
-                "clone_empty_preset.json",
-                r#"{"source":"a.glyphs","targets":{"a":{"output":"OUT/A.ttf"},"b":{"clone_of":"a","family_name":"B","preset":"","output":"OUT/B.ttf"}}}"#,
             ),
         ];
         for (name, body) in cases {
