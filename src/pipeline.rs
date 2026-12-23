@@ -1,25 +1,18 @@
 //! Pure in-memory multi-target variable icon font compiler pipeline.
 
+use crate::codepoints::CodepointMap;
 use crate::compiler::BuiltFont;
 use crate::error::{Error, Result};
-use crate::features::{
-    AutoVariationRule, LigatureConfig, generate_ligatures_fea, generate_variation_rules,
-};
-use crate::ir_source::{IconSource, InMemoryGlyphSpec, SharedSource, TargetGlyph, TargetGlyphs};
+use crate::ir_source::{IconSource, SharedSource};
+use crate::manifest::Manifest;
 use crate::masters::DesignSpace;
 use crate::outline::{CurveMode, Outline, has_ignored_parts};
-use crate::remove_axis::{collect_dropped_axis_orphans, remove_axis_in_memory};
-use crate::space::{
-    FontSpace, SourceLocation, SpaceRule, normalize_mappings_for_space, parse_conditions,
-    parse_tag, populate_space_from_source, to_ir_axes, validate_rule_axes,
-    validate_surviving_rule_axes,
-};
+use crate::target::TargetPlan;
 use fontdrasil::types::Tag;
 use glyphs_reader::Font;
 use rayon::prelude::*;
-use regex::RegexSet;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
@@ -30,28 +23,6 @@ use write_fonts::read::FontRef;
 /// Same as `gftools fix-nonhinting`.
 const UNHINTED_PREP: [u8; 7] = [0xB8, 0x01, 0xFF, 0x85, 0xB0, 0x04, 0x8D];
 
-/// Specification for one compiled output variable font.
-#[derive(Clone, Debug)]
-pub(crate) struct FontTargetSpec {
-    pub label: String,
-    pub output_path: PathBuf,
-    pub drop_axes: Vec<String>,
-    pub glyphs: Vec<InMemoryGlyphSpec>,
-    pub excluded_glyphs: HashSet<String>,
-    pub exclude_regex: Option<RegexSet>,
-    pub family_name: Option<String>,
-}
-
-/// Complete multi-target compilation plan for one loaded source font.
-#[derive(Clone, Debug)]
-pub(crate) struct BuildPlan {
-    pub space: FontSpace,
-    pub parallel_fonts: usize,
-    pub ligatures: Option<LigatureConfig>,
-    pub auto_rules: Vec<AutoVariationRule>,
-    pub targets: Vec<FontTargetSpec>,
-}
-
 struct CompiledJob {
     label: String,
     output_path: PathBuf,
@@ -60,12 +31,16 @@ struct CompiledJob {
     ir_source: IconSource,
 }
 
-/// Compiles all targets in `plan` from `source` purely in memory, invoking `on_font` **on the
+/// Compiles all targets in `manifest` from `source` purely in memory, invoking `on_font` **on the
 /// calling thread** as soon as each font finishes compiling so buffers can be streamed immediately
 /// without holding every compiled `.ttf` in memory at once.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_plan_streaming<F>(
     mut source: Font,
-    plan: BuildPlan,
+    manifest: &Manifest,
+    codepoints: &CodepointMap,
+    output_dir: Option<&Path>,
+    parallel_fonts: usize,
     curve_mode: CurveMode,
     on_font: F,
 ) -> Result<()>
@@ -73,54 +48,49 @@ where
     F: FnMut(BuiltFont) -> Result<()>,
 {
     let t_total = Instant::now();
-    if plan.targets.is_empty() {
+    if manifest.targets.is_empty() {
         return Ok(());
     }
 
-    let BuildPlan {
-        mut space,
-        parallel_fonts,
-        ligatures,
-        auto_rules,
-        targets,
-    } = plan;
-    let _ = populate_space_from_source(&mut space, &source)?;
-    if !auto_rules.is_empty() {
-        let parsed_auto: Vec<SpaceRule> = auto_rules
-            .iter()
-            .map(|r| {
-                Ok(SpaceRule {
-                    conditions: parse_conditions(&r.conditions)?,
-                    substitutions: Vec::new(),
-                })
-            })
-            .collect::<Result<_>>()?;
-        validate_rule_axes(&parsed_auto, &space.axes)?;
-    }
-    normalize_mappings_for_space(&mut space)?;
-    let ir_axes = to_ir_axes(&space.axes).map_err(|e| Error::Fontc(e.to_string()))?;
-    let design_space = DesignSpace::new(&source, &ir_axes, &space.mappings)?;
-    source.default_master_idx = design_space.default_master;
-    let num_authored = source.masters.len();
-    let num_derived = design_space.masters.len() - num_authored;
-    space.sources = design_space
-        .masters
-        .iter()
-        .map(|master| SourceLocation {
-            location: master.location.clone(),
-        })
+    let space = DesignSpace::new(&source, manifest)?;
+    source.default_master_idx = space.default_master;
+    let plans: Vec<_> = manifest
+        .targets
+        .values()
+        .map(|target| TargetPlan::new(&source, &space, manifest, target, codepoints))
         .collect();
-    let needed_glyphs = collect_needed_glyph_indices(&targets, source.glyph_order.len())?;
+    let drawings: HashSet<usize> = plans
+        .iter()
+        .flat_map(|plan| plan.glyphs.values().map(|glyph| glyph.source))
+        .collect();
 
     let t_pool = Instant::now();
-    let outlines = load_master_outlines(&source, &needed_glyphs, curve_mode)?;
+    let mut ignored: Vec<&str> = drawings
+        .iter()
+        .map(|&i| &source.glyphs[&source.glyph_order[i]])
+        .filter(|glyph| has_ignored_parts(glyph))
+        .map(|glyph| glyph.name.as_str())
+        .collect();
+    if !ignored.is_empty() {
+        ignored.sort_unstable();
+        log::warn!("open paths and alternate layers are left out: {ignored:?}");
+    }
+    let outlines = drawings
+        .into_par_iter()
+        .map(|i| {
+            let glyph = &source.glyphs[&source.glyph_order[i]];
+            Ok((i, Outline::read(&source, glyph, curve_mode)?))
+        })
+        .collect::<Result<HashMap<_, _>>>()?;
+    let num_authored = source.masters.len();
+    let num_derived = space.masters.len() - num_authored;
     let glyphs_processed = outlines.len();
     let total_glyphs = source.glyph_order.len();
     // Source glyphs take up a lot of memory, which `fontc` needs.
     source.glyphs.clear();
     let shared = Arc::new(SharedSource {
         font: source,
-        space: design_space,
+        space,
         outlines,
     });
     log_step(
@@ -137,16 +107,22 @@ where
     );
 
     let t_prep = Instant::now();
-    let jobs: Vec<CompiledJob> = targets
-        .into_par_iter()
-        .map(|target| {
-            prepare_target_job(
-                target,
-                &space,
-                ligatures.as_ref(),
-                &auto_rules,
-                Arc::clone(&shared),
-            )
+    let jobs: Vec<CompiledJob> = manifest
+        .targets
+        .iter()
+        .zip(plans)
+        .map(|((label, target), plan)| {
+            let output_path = join_output_path(output_dir, &target.output);
+            let is_full_axis = target.drop_axes.is_empty();
+            let ir_source = IconSource::new(Arc::clone(&shared), manifest, target, plan)
+                .map_err(|err| Error::Fontc(format!("{}: {err}", output_path.display())))?;
+            Ok(CompiledJob {
+                label: label.clone(),
+                output_path,
+                add_nonhinting_prep: ir_source.is_unhinted(),
+                is_full_axis,
+                ir_source,
+            })
         })
         .collect::<Result<_>>()?;
     log_step(
@@ -163,203 +139,11 @@ where
     execute_jobs_streaming(parallel_fonts, jobs, &t_total, on_font)
 }
 
-fn collect_needed_glyph_indices(
-    targets: &[FontTargetSpec],
-    total_glyphs: usize,
-) -> Result<Vec<bool>> {
-    let mut needed = vec![false; total_glyphs];
-    for glyph in targets.iter().flat_map(|t| &t.glyphs) {
-        let slot = needed.get_mut(glyph.orig_glyph_idx).ok_or_else(|| {
-            Error::InvalidConfig(format!(
-                "Target glyph '{}' references out-of-bounds source index {} \
-                 (source has {total_glyphs} glyphs)",
-                glyph.glyph_name, glyph.orig_glyph_idx
-            ))
-        })?;
-        *slot = true;
+fn join_output_path(output_dir: Option<&Path>, rel: &Path) -> PathBuf {
+    match output_dir {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(rel),
+        _ => rel.to_path_buf(),
     }
-    Ok(needed)
-}
-
-fn load_master_outlines(
-    font: &Font,
-    needed_glyphs: &[bool],
-    curve_mode: CurveMode,
-) -> Result<HashMap<usize, Vec<Option<Outline>>>> {
-    let drawings: Vec<usize> = needed_glyphs
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, &needed)| needed.then_some(idx))
-        .collect();
-    let mut ignored: Vec<&str> = drawings
-        .iter()
-        .filter_map(|&idx| font.glyphs.get(&font.glyph_order[idx]))
-        .filter(|glyph| has_ignored_parts(glyph))
-        .map(|glyph| glyph.name.as_str())
-        .collect();
-    if !ignored.is_empty() {
-        ignored.sort_unstable();
-        log::warn!("open paths and alternate layers are left out: {ignored:?}");
-    }
-    drawings
-        .into_par_iter()
-        .map(|idx| {
-            let glyph_name = &font.glyph_order[idx];
-            let glyph = font.glyphs.get(glyph_name.as_str()).ok_or_else(|| {
-                Error::InvalidConfig(format!(
-                    "Glyph '{glyph_name}' listed in glyph order not found in glyphs"
-                ))
-            })?;
-            Ok((idx, Outline::read(font, glyph, curve_mode)?))
-        })
-        .collect::<Result<HashMap<_, _>>>()
-}
-
-fn prepare_target_job(
-    target: FontTargetSpec,
-    base_space: &FontSpace,
-    ligatures: Option<&LigatureConfig>,
-    auto_rules: &[AutoVariationRule],
-    shared: Arc<SharedSource>,
-) -> Result<CompiledJob> {
-    let FontTargetSpec {
-        label,
-        output_path,
-        drop_axes: raw_drop_axes,
-        mut glyphs,
-        excluded_glyphs,
-        exclude_regex,
-        family_name,
-    } = target;
-
-    let mut target_space = base_space.clone();
-    let drop_axes = resolve_drop_axes(&raw_drop_axes)?;
-    let is_full_axis = drop_axes.is_empty();
-
-    if !target_space.rules.is_empty() {
-        let exported: HashSet<&str> = glyphs
-            .iter()
-            .filter(|s| s.export)
-            .map(|s| s.glyph_name.as_str())
-            .collect();
-        for rule in &mut target_space.rules {
-            rule.substitutions.retain(|(from, to)| {
-                exported.contains(from.as_str()) && exported.contains(to.as_str())
-            });
-        }
-        target_space
-            .rules
-            .retain(|rule| !rule.substitutions.is_empty());
-    }
-
-    if !auto_rules.is_empty() {
-        let active_manual_bases: HashSet<&str> = target_space
-            .rules
-            .iter()
-            .filter(|rule| {
-                rule.conditions
-                    .iter()
-                    .all(|(tag, _, _)| !drop_axes.contains(tag))
-            })
-            .flat_map(|rule| rule.substitutions.iter().map(|(from, _)| from.as_str()))
-            .collect();
-        let exported_names: Vec<&str> = glyphs
-            .iter()
-            .filter(|s| s.export)
-            .map(|s| s.glyph_name.as_str())
-            .collect();
-        let mut combined = if drop_axes.is_empty() {
-            generate_variation_rules(&exported_names, auto_rules, &active_manual_bases)?
-        } else {
-            let (dropped_auto, surviving_auto): (Vec<_>, Vec<_>) =
-                auto_rules.iter().cloned().partition(|rule| {
-                    rule.conditions
-                        .keys()
-                        .any(|tag| parse_tag(tag).ok().is_some_and(|t| drop_axes.contains(&t)))
-                });
-            let mut rules =
-                generate_variation_rules(&exported_names, &surviving_auto, &active_manual_bases)?;
-            // Run dropped-axis auto rules afterward so they cannot steal suffixes from surviving
-            // rules while still supplying unencoded RHS glyphs for orphan pruning.
-            rules.extend(generate_variation_rules(
-                &exported_names,
-                &dropped_auto,
-                &active_manual_bases,
-            )?);
-            rules
-        };
-        combined.extend(target_space.rules);
-        target_space.rules = combined;
-    }
-
-    if !drop_axes.is_empty() {
-        let encoded: HashSet<&str> = glyphs
-            .iter()
-            .filter(|s| !s.codepoints.is_empty())
-            .map(|s| s.glyph_name.as_str())
-            .collect();
-        let orphans = collect_dropped_axis_orphans(&target_space, &drop_axes, &encoded);
-        for &axis_tag in &drop_axes {
-            remove_axis_in_memory(&mut target_space, axis_tag)?;
-        }
-        if !orphans.is_empty() {
-            for spec in glyphs
-                .iter_mut()
-                .filter(|s| orphans.contains(s.glyph_name.as_str()))
-            {
-                spec.export = false;
-            }
-        }
-    }
-
-    let features_fea = ligatures
-        .map(|cfg| {
-            let exported: Vec<&str> = glyphs
-                .iter()
-                .filter(|g| g.export)
-                .map(|g| g.glyph_name.as_str())
-                .collect();
-            let excluded: HashSet<&str> = excluded_glyphs.iter().map(String::as_str).collect();
-            generate_ligatures_fea(&exported, cfg, &excluded, exclude_regex.as_ref())
-        })
-        .unwrap_or_default();
-
-    validate_surviving_rule_axes(&target_space.rules, &target_space.axes)?;
-
-    let target_glyphs: TargetGlyphs = glyphs
-        .into_iter()
-        .filter(|spec| spec.export)
-        .map(|spec| {
-            (
-                spec.glyph_name,
-                TargetGlyph {
-                    source: spec.orig_glyph_idx,
-                    codepoints: spec.codepoints.into_iter().collect(),
-                },
-            )
-        })
-        .collect();
-
-    let ir_source = IconSource::new(
-        shared,
-        &target_space,
-        family_name.as_deref(),
-        target_glyphs,
-        features_fea,
-    )
-    .map_err(|err| Error::Fontc(format!("{}: {err}", output_path.display())))?;
-
-    Ok(CompiledJob {
-        label,
-        output_path,
-        add_nonhinting_prep: ir_source.is_unhinted(),
-        is_full_axis,
-        ir_source,
-    })
-}
-
-fn resolve_drop_axes(raw_axes: &[String]) -> Result<Vec<Tag>> {
-    raw_axes.iter().map(|s| parse_tag(s.trim())).collect()
 }
 
 fn execute_jobs_streaming<F>(

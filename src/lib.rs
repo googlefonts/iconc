@@ -9,37 +9,25 @@ extern crate self as iconc;
 #[cfg(feature = "cli")]
 pub mod cli;
 
+mod codepoints;
 pub(crate) mod compiler;
 pub(crate) mod error;
-pub(crate) mod features;
 mod files;
 pub(crate) mod ir_source;
-pub(crate) mod manifest;
+mod manifest;
 mod masters;
-pub(crate) mod nam;
 mod outline;
 pub(crate) mod pipeline;
-pub(crate) mod remove_axis;
-pub(crate) mod space;
+mod target;
 #[cfg(test)]
 mod testing;
 
+pub use crate::codepoints::{CodepointMap, CodepointsParser, parse_nam};
 pub use crate::compiler::{BuiltFont, CompileOptions, Compiler, TargetInfo};
 pub use crate::error::{Error, Result};
-pub use crate::nam::CodepointMap;
 pub use crate::outline::CurveMode;
 pub use glyphs_reader::{FileReader, StdFileReader};
 
 /// Optional custom parser for manifest or option `codepoints` files.
 pub type CodepointsLoader =
     dyn Fn(&std::path::Path, &(dyn FileReader + Sync)) -> Result<CodepointMap>;
-
-/// Splits `name` into `(base, Some(suffix))` at the first `.` after index 0, or `(name, None)`
-/// for unsuffixed glyphs and leading-dot glyphs such as `.notdef`.
-#[must_use]
-pub(crate) fn split_glyph_base(name: &str) -> (&str, Option<&str>) {
-    match name.find('.') {
-        Some(dot) if dot > 0 => (&name[..dot], Some(&name[dot + 1..])),
-        _ => (name, None),
-    }
-}

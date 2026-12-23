@@ -72,7 +72,7 @@ impl CliArgs {
     }
 
     /// Like [`CliArgs::run`], with an optional custom parser for manifest or `--codepoints` files
-    /// (defaults to [`iconc::CodepointMap::load_nam`]).
+    /// (defaults to [`iconc::parse_nam`]).
     pub fn run_with_codepoints_loader(
         &self,
         files: &(dyn FileReader + Sync),
@@ -315,10 +315,10 @@ versionMinor = 0;
             &cfg_path,
             r#"{
   "source": "../sources/Cli.glyphs",
-  "axes": [
-    { "tag": "FILL", "name": "Fill", "min": 0, "default": 0, "max": 1, "map": [[0, 0], [1, 100]] },
-    { "tag": "wght", "name": "Weight", "min": 400, "default": 400, "max": 700, "map": [[400, 80], [700, 126]] }
-  ],
+  "axes": {
+    "FILL": { "min": 0, "default": 0, "max": 1, "map": [[0, 0], [1, 100]] },
+    "wght": { "min": 400, "default": 400, "max": 700, "map": [[400, 80], [700, 126]] }
+  },
   "targets": {
     "full": { "output": "OUT/Cli[FILL,wght].ttf" },
     "nofill": { "output": "OUT/Cli[wght].ttf", "drop_axes": ["FILL"] }

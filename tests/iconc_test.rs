@@ -211,32 +211,28 @@ versionMinor = 0;
 }
 
 fn fill_wght_axes_json() -> &'static str {
-    r#"[
-    {
-      "tag": "FILL",
-      "name": "Fill",
+    r#"{
+    "FILL": {
       "min": 0,
       "default": 0,
       "max": 1,
       "map": [[0, 0], [1, 100]],
       "stat": [
-        { "name": "Normal", "value": 0, "elidable": true },
+        { "name": "Normal", "value": 0 },
         { "name": "Filled", "value": 1 }
       ]
     },
-    {
-      "tag": "wght",
-      "name": "Weight",
+    "wght": {
       "min": 400,
       "default": 400,
       "max": 700,
       "map": [[400, 80], [700, 126]],
       "stat": [
-        { "name": "Regular", "value": 400, "linked": 700, "elidable": true },
+        { "name": "Regular", "value": 400, "linked": 700 },
         { "name": "Bold", "value": 700 }
       ]
     }
-  ]"#
+  }"#
 }
 
 fn write_minimal_glyphspackage(pkg: &Path, include_meta: bool, include_extra_unlisted: bool) {
@@ -357,7 +353,6 @@ fn test_builtin_and_fontc_curve_modes_end_to_end() {
         format!(
             r#"{{
   "source": "../sources/Test.glyphs",
-  "elided_fallback_name": "Regular",
   "axes": {axes},
   "targets": {{
     "builtin": {{
@@ -423,32 +418,27 @@ fn test_variation_model_synthesis_end_to_end() {
             format!(
                 r#"{{
   "source": "../sources/Mapped.glyphs",
-  "elided_fallback_name": "Regular",
-  "axes": [
-    {{
-      "tag": "opsz",
-      "name": "Optical Size",
+  "axes": {{
+    "opsz": {{
       "min": 24,
       "default": 24,
       "max": 48,
       "stat": [
-        {{ "name": "24pt", "value": 24, "elidable": true }},
+        {{ "name": "24pt", "value": 24 }},
         {{ "name": "48pt", "value": 48 }}
       ]
     }},
-    {{
-      "tag": "wght",
-      "name": "Weight",
+    "wght": {{
       "min": 400,
       "default": 400,
       "max": 700,
       "map": [[400, 80], [700, 126]],
       "stat": [
-        {{ "name": "Regular", "value": 400, "linked": 700, "elidable": true }},
+        {{ "name": "Regular", "value": 400, "linked": 700 }},
         {{ "name": "Bold", "value": 700 }}
       ]
     }}
-  ],
+  }},
   "mappings": {mappings_json},
   "targets": {{
     "main": {{ "output": "OUT/Mapped.ttf" }}
@@ -464,13 +454,13 @@ fn test_variation_model_synthesis_end_to_end() {
     // mapping when synthesized via VariationModel.
     let mapped_path = write_manifest(
         "mapped.json",
-        r#"[{"name": "Bold 48pt", "in": {"opsz": 48, "wght": 126}, "out": {"wght": 110}}]"#,
+        r#"{"Bold 48pt": {"in": {"opsz": 48, "wght": 126}, "out": {"wght": 110}}}"#,
     );
     let full_mapped_path = write_manifest(
         "full_mapped.json",
-        r#"[{"name": "Bold 48pt", "in": {"opsz": 48, "wght": 126}, "out": {"opsz": 48, "wght": 110}}]"#,
+        r#"{"Bold 48pt": {"in": {"opsz": 48, "wght": 126}, "out": {"opsz": 48, "wght": 110}}}"#,
     );
-    let plain_path = write_manifest("plain.json", "[]");
+    let plain_path = write_manifest("plain.json", "{}");
 
     let fontc_opts = CompileOptions {
         curve_mode: CurveMode::Fontc,
@@ -530,7 +520,6 @@ fn test_prep_gasp_mvar_and_metadata() {
         format!(
             r#"{{
   "source": "../sources/Test.glyphs",
-  "elided_fallback_name": "Regular",
   "axes": {axes},
   "targets": {{
     "main": {{
@@ -659,28 +648,25 @@ fn test_axis_dropping_stat_slicing_non_identity_default_and_rclt_rules() {
         format!(
             r#"{{
   "source": "../sources/Rev.glyphs",
-  "elided_fallback_name": "Regular",
   "axes": {axes},
   "rules": {{
-    "manual": [
-      {{
-        "name": "excluded_glyph_rule",
-        "if": {{ "FILL": [99, null] }},
+    "manual": {{
+      "excluded_glyph_rule": {{
+        "if": {{ "FILL": [0.99, null] }},
         "sub": {{ "e": "home" }}
       }},
-      {{
-        "name": "fill_swap",
-        "if": {{ "FILL": [99, null] }},
+      "fill_swap": {{
+        "if": {{ "FILL": [0.99, null] }},
         "sub": {{ "home": "home.fill" }}
       }}
-    ]
+    }}
   }},
   "targets": {{
     "full": {{ "output": "OUT/Full[FILL,wght].ttf" }},
     "drop_wght": {{
       "output": "OUT/OnlyFill[FILL].ttf",
       "drop_axes": ["wght"],
-      "exclude_glyphs": ["h", "o", "m", "e"]
+      "glyphs": {{ "exclude_glyphs": ["h", "o", "m", "e"] }}
     }}
   }}
 }}"#,
@@ -777,22 +763,17 @@ fn test_manifest_presets_family_name_aliases_meta_and_compile_to_dir() {
             r#"{{
   "source": "../sources/TestIcons[FILL,wght].glyphspackage",
   "codepoints": "icons.nam",
-  "elided_fallback_name": "Regular",
   "axes": {axes},
-  "ligatures": {{
-    "aliases": {{
-      "excluded_alias": "home",
-      "kept_alias": "home"
-    }},
-    "codepoint_only_aliases": ["kept_alias"]
+  "aliases": {{
+    "excluded_alias": "home",
+    "kept_alias": "home"
   }},
+  "codepoint_only_aliases": ["kept_alias"],
   "presets": {{
     "custom": {{
-      "exclude": ["\\.alt_b$"],
+      "exclude_variants": ["alt_b"],
       "exclude_glyphs": ["excluded_alias"],
-      "exclude_siblings": [
-        {{ "when_present": "\\.alt_a$", "exclude": "\\.alt_b$" }}
-      ]
+      "superseded_variants": {{ "alt_b": "alt_a" }}
     }}
   }},
   "targets": {{
@@ -801,9 +782,7 @@ fn test_manifest_presets_family_name_aliases_meta_and_compile_to_dir() {
       "preset": "custom",
       "family_name": "Custom Icons",
       "drop_axes": ["FILL"],
-      "rename": {{
-        "\\.alt_a$": ""
-      }}
+      "glyphs": {{ "promote_variants": ["alt_a"] }}
     }}
   }}
 }}"#,
@@ -890,6 +869,7 @@ fn test_list_targets_target_filtering_and_validation() {
         &m1,
         r#"{
   "source": "../sources/A.glyphspackage",
+  "axes": {},
   "targets": {
     "a": { "output": "OUT/A.ttf" },
     "a-alt": { "output": "OUT/AAlt.ttf", "family_name": "A Alt" }
@@ -903,6 +883,7 @@ fn test_list_targets_target_filtering_and_validation() {
         &m2,
         r#"{
   "source": "../sources/B.glyphspackage",
+  "axes": {},
   "targets": {
     "b": { "output": "OUT/A.ttf" }
   }
@@ -957,7 +938,6 @@ fn test_streaming_caller_thread_zero_disk_and_error_cancellation() {
         format!(
             r#"{{
   "source": "../sources/Stream.glyphspackage",
-  "elided_fallback_name": "Regular",
   "axes": {axes},
   "targets": {{
     "full": {{ "output": "OUT/TestIcons[FILL,wght].ttf" }},
@@ -1032,17 +1012,15 @@ fn test_dropped_axis_dotless_orphan_omitted_from_ligatures() {
   "codepoints": "icons.nam",
   "axes": {axes},
   "rules": {{
-    "manual": [
-      {{
-        "if": {{ "FILL": [99, null] }},
+    "manual": {{
+      "fill_memo": {{
+        "if": {{ "FILL": [0.99, null] }},
         "sub": {{ "home": "memo" }}
       }}
-    ]
-  }},
-  "ligatures": {{
-    "aliases": {{
-      "note": "memo"
     }}
+  }},
+  "aliases": {{
+    "note": "memo"
   }},
   "targets": {{
     "nofill": {{ "output": "OUT/TestIcons[wght].ttf", "drop_axes": ["FILL"] }}
@@ -1136,12 +1114,12 @@ versionMinor = 0;
   "source": "../sources/Rules.glyphs",
   "axes": {axes},
   "rules": {{
-    "manual": [
-      {{ "if": {{ "FILL": [99, null] }}, "sub": {{ "home": "home.fill_only" }} }},
-      {{ "if": {{ "wght": [100, null] }}, "sub": {{ "star": "star.missing" }} }}
-    ],
+    "manual": {{
+      "fill_only": {{ "if": {{ "FILL": [0.99, null] }}, "sub": {{ "home": "home.fill_only" }} }},
+      "missing": {{ "if": {{ "wght": [500, null] }}, "sub": {{ "star": "star.missing" }} }}
+    }},
     "auto": [
-      {{ "if": {{ "wght": [100, null] }}, "substitutions": {{ "bold": null }} }}
+      {{ "if": {{ "wght": [500, null] }}, "variant": "bold" }}
     ]
   }},
   "targets": {{
@@ -1173,7 +1151,7 @@ versionMinor = 0;
 }
 
 #[test]
-fn test_alias_regex_and_normalized_exclusion_and_no_fallback_after_merge() {
+fn test_alias_exclusion_and_existing_glyph_name_precedence() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let src_path = tmp.path().join("sources/Aliases.glyphs");
     std::fs::create_dir_all(src_path.parent().unwrap()).expect("mkdir sources");
@@ -1243,19 +1221,18 @@ versionMinor = 0;
   "source": "../sources/Aliases.glyphs",
   "codepoints": "icons.nam",
   "axes": {axes},
-  "ligatures": {{
-    "aliases": {{
-      "old_home": "home",
-      "10k": "home",
-      "drop_me": "home"
-    }}
+  "aliases": {{
+    "old_home": "home",
+    "10k": "home",
+    "drop_me": "home"
   }},
   "targets": {{
     "nofill": {{
       "output": "OUT/Aliases[wght].ttf",
       "drop_axes": ["FILL"],
-      "exclude_glyphs": ["_10k"],
-      "exclude": ["^drop_"]
+      "glyphs": {{
+        "exclude_glyphs": ["10k", "drop_me"]
+      }}
     }}
   }}
 }}"#,
@@ -1269,11 +1246,11 @@ versionMinor = 0;
         .expect("compile aliases");
     let fref = FontRef::new(&built[0].bytes).expect("parse ttf");
     let cmap = fref.cmap().expect("cmap");
-    // `old_home`'s .nam codepoint merged into `home`; its .glyphs unicode 0xE999 did NOT leak back.
+    // `old_home` is already a glyph name, so the alias is ignored and it keeps its own mapping.
     assert!(cmap.map_codepoint(0xE88Au32).is_some());
-    assert_eq!(cmap.map_codepoint(0xE901u32), cmap.map_codepoint(0xE88Au32));
-    assert!(cmap.map_codepoint(0xE999u32).is_none());
-    // `_10k` excluded alias `10k`, and `^drop_` excluded `drop_me` from codepoint merging.
+    assert!(cmap.map_codepoint(0xE901u32).is_some());
+    assert_ne!(cmap.map_codepoint(0xE901u32), cmap.map_codepoint(0xE88Au32));
+    // Excluded aliases do not merge into `home`.
     assert!(cmap.map_codepoint(0xE902u32).is_none());
     assert!(cmap.map_codepoint(0xE903u32).is_none());
 }
