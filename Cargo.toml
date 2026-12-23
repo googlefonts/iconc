@@ -6,22 +6,21 @@ description = "In-memory Rust variable icon font compiler built on fontc."
 license = "Apache-2.0"
 repository = "https://github.com/googlefonts/iconc"
 
-[lib]
-name = "iconc"
-path = "src/lib.rs"
-
 [[bin]]
 name = "iconc"
-path = "src/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "cli"
 required-features = ["cli"]
 
 [features]
 default = ["cli"]
-cli = ["dep:clap"]
+cli = ["dep:clap", "dep:env_logger"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"], optional = true }
-font-types = "0.12.7"
+env_logger = { version = "0.11", optional = true }
 fontc = { version = "3.0.0", default-features = false, features = ["rayon"] }
 fontdrasil = "3.0.0"
 fontir = "3.0.0"
@@ -31,12 +30,10 @@ indexmap = { version = "2.0", features = ["serde"] }
 kurbo = "0.13.0"
 log = "0.4"
 rayon = "1.6"
-read-fonts = "0.47.0"
-regex = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-write-fonts = { version = "0.56.0", features = ["read", "tables"] }
+write-fonts = { version = "0.56.0", features = ["read", "serde", "tables"] }
 
 [dev-dependencies]
-tempfile = "3.3"
+skrifa = "0.50.0"
