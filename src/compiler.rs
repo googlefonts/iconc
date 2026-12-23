@@ -256,7 +256,7 @@ impl<'a> Compiler<'a> {
                 self.files,
                 self.codepoints_loader,
             )?;
-            pipeline::compile_plan_streaming(&source, plan, self.options.curve_mode, &mut on_font)?;
+            pipeline::compile_plan_streaming(source, plan, self.options.curve_mode, &mut on_font)?;
         }
         Ok(())
     }

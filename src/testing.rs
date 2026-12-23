@@ -49,6 +49,22 @@ pub(crate) fn glyph(name: &str, width: u32, shapes: [&str; 3]) -> String {
     )
 }
 
+/// Glyphs drawn as squares of 100, 200, and 400 units. Their widths count up from 1000, which
+/// tells which drawing a glyph has.
+pub(crate) fn squares(names: &[&str]) -> Vec<String> {
+    let square = |size| {
+        closed(&format!(
+            "(0,0,l),({size},0,l),({size},{size},l),(0,{size},l)"
+        ))
+    };
+    let shapes = [100, 200, 400].map(square);
+    let shapes = [0, 1, 2].map(|i| shapes[i].as_str());
+    (1000..)
+        .zip(names)
+        .map(|(width, name)| glyph(name, width, shapes))
+        .collect()
+}
+
 /// A closed contour.
 pub(crate) fn closed(nodes: &str) -> String {
     format!("{{ closed = 1; nodes = ({nodes}); }}")

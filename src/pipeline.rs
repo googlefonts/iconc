@@ -8,23 +8,19 @@ use crate::features::{
 use crate::ir_source::{
     FontSourceBuildArgs, InMemoryFontSource, InMemoryGlyphSpec, MasterGlyphPool,
 };
+use crate::masters::DesignSpace;
 use crate::outline::{CurveMode, Outline, has_ignored_parts};
 use crate::remove_axis::{collect_dropped_axis_orphans, remove_axis_in_memory};
 use crate::space::{
-    FontSpace, SpaceRule, parse_conditions, parse_tag, populate_space_from_source, to_ir_axes,
-    validate_rule_axes, validate_surviving_rule_axes,
+    FontSpace, SourceLocation, SpaceRule, normalize_mappings_for_space, parse_conditions,
+    parse_tag, populate_space_from_source, to_ir_axes, validate_rule_axes,
+    validate_surviving_rule_axes,
 };
-use crate::synth::{
-    SynthScratch, build_synth_variation_plan, execute_schedule_for_masters,
-    prepare_synth_space_in_memory,
-};
-use fontdrasil::coords::DesignLocation;
 use fontdrasil::types::Tag;
-use fontir::ir::GlyphInstance;
 use glyphs_reader::Font;
 use rayon::prelude::*;
 use regex::RegexSet;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -58,15 +54,9 @@ pub(crate) struct BuildPlan {
     pub targets: Vec<FontTargetSpec>,
 }
 
-struct ProcessedGlyph {
-    masters: Vec<Option<GlyphInstance>>,
-    processed: bool,
-}
-
 struct LoadedMasterPool {
-    total_masters: usize,
+    design_space: Arc<DesignSpace>,
     glyph_pool: Arc<MasterGlyphPool>,
-    glyphs_processed: usize,
 }
 
 struct CompiledJob {
@@ -81,7 +71,7 @@ struct CompiledJob {
 /// calling thread** as soon as each font finishes compiling so buffers can be streamed immediately
 /// without holding every compiled `.ttf` in memory at once.
 pub(crate) fn compile_plan_streaming<F>(
-    source: &Font,
+    mut source: Font,
     plan: BuildPlan,
     curve_mode: CurveMode,
     on_font: F,
@@ -101,7 +91,7 @@ where
         auto_rules,
         targets,
     } = plan;
-    let master_order = populate_space_from_source(&mut space, source)?;
+    let _ = populate_space_from_source(&mut space, &source)?;
     if !auto_rules.is_empty() {
         let parsed_auto: Vec<SpaceRule> = auto_rules
             .iter()
@@ -114,29 +104,46 @@ where
             .collect::<Result<_>>()?;
         validate_rule_axes(&parsed_auto, &space.axes)?;
     }
+    normalize_mappings_for_space(&mut space)?;
+    let ir_axes = to_ir_axes(&space.axes).map_err(|e| Error::Fontc(e.to_string()))?;
+    let design_space = DesignSpace::new(&source, &ir_axes, &space.mappings)?;
+    source.default_master_idx = design_space.default_master;
+    let master_order: Vec<usize> = (0..source.masters.len()).collect();
+    let num_authored = source.masters.len();
+    let num_derived = design_space.masters.len() - num_authored;
+    space.sources = design_space
+        .masters
+        .iter()
+        .enumerate()
+        .map(|(pool_idx, master)| SourceLocation {
+            pool_idx,
+            style_name: source
+                .masters
+                .get(pool_idx)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| format!("Synth_{pool_idx}")),
+            location: master.location.clone(),
+        })
+        .collect();
     let needed_glyphs = collect_needed_glyph_indices(&targets, source.glyph_order.len())?;
 
-    let num_authored = space.sources.len();
-    let synth_locs = prepare_synth_space_in_memory(&mut space)?;
-
     let t_pool = Instant::now();
-    let loaded = load_and_synthesize_master_pool(
-        source,
-        &space,
-        &master_order,
-        num_authored,
-        &synth_locs,
-        &needed_glyphs,
-        curve_mode,
-    )?;
+    let outlines = load_master_outlines(&source, &needed_glyphs, curve_mode)?;
+    let glyphs_processed = outlines.len();
+    // Source glyphs take up a lot of memory, which `fontc` needs.
+    source.glyphs.clear();
+    let loaded = LoadedMasterPool {
+        design_space: Arc::new(design_space),
+        glyph_pool: Arc::new(outlines),
+    };
     log_step(
         &t_total,
         "POOL",
         &format!(
-            "Loaded {} masters + synthesized {} masters across {}/{} glyphs in {:.2}s",
+            "Loaded {} masters + {} derived masters across {}/{} glyphs in {:.2}s",
             num_authored,
-            synth_locs.len(),
-            loaded.glyphs_processed,
+            num_derived,
+            glyphs_processed,
             source.glyph_order.len(),
             t_pool.elapsed().as_secs_f64(),
         ),
@@ -148,7 +155,7 @@ where
         .map(|target| {
             prepare_target_job(
                 target,
-                source,
+                &source,
                 &space,
                 ligatures.as_ref(),
                 &auto_rules,
@@ -189,37 +196,19 @@ fn collect_needed_glyph_indices(
     Ok(needed)
 }
 
-fn load_and_synthesize_master_pool(
+fn load_master_outlines(
     font: &Font,
-    space: &FontSpace,
-    master_order: &[usize],
-    num_authored: usize,
-    synth_locs: &[DesignLocation],
     needed_glyphs: &[bool],
     curve_mode: CurveMode,
-) -> Result<LoadedMasterPool> {
-    let total_masters = num_authored + synth_locs.len();
-    let synth_plan = if synth_locs.is_empty() {
-        None
-    } else {
-        let axes = to_ir_axes(&space.axes).map_err(|e| Error::Fontc(e.to_string()))?;
-        let source_locations: Vec<DesignLocation> = space.sources[..num_authored]
-            .iter()
-            .map(|s| s.location.clone())
-            .collect();
-        Some(build_synth_variation_plan(
-            &axes,
-            &source_locations,
-            synth_locs,
-        )?)
-    };
-
-    let mut ignored: Vec<&str> = font
-        .glyph_order
+) -> Result<MasterGlyphPool> {
+    let drawings: Vec<usize> = needed_glyphs
         .iter()
         .enumerate()
-        .filter(|&(idx, _)| needed_glyphs[idx])
-        .filter_map(|(_, name)| font.glyphs.get(name.as_str()))
+        .filter_map(|(idx, &needed)| needed.then_some(idx))
+        .collect();
+    let mut ignored: Vec<&str> = drawings
+        .iter()
+        .filter_map(|&idx| font.glyphs.get(&font.glyph_order[idx]))
         .filter(|glyph| has_ignored_parts(glyph))
         .map(|glyph| glyph.name.as_str())
         .collect();
@@ -227,57 +216,18 @@ fn load_and_synthesize_master_pool(
         ignored.sort_unstable();
         log::warn!("open paths and alternate layers are left out: {ignored:?}");
     }
-
-    let processed: Vec<ProcessedGlyph> = font
-        .glyph_order
-        .par_iter()
-        .enumerate()
-        .map_init(SynthScratch::default, |scratch, (idx, glyph_name)| {
-            if !needed_glyphs[idx] {
-                return Ok(ProcessedGlyph {
-                    masters: Vec::new(),
-                    processed: false,
-                });
-            }
+    drawings
+        .into_par_iter()
+        .map(|idx| {
+            let glyph_name = &font.glyph_order[idx];
             let glyph = font.glyphs.get(glyph_name.as_str()).ok_or_else(|| {
                 Error::InvalidConfig(format!(
                     "Glyph '{glyph_name}' listed in glyph order not found in glyphs"
                 ))
             })?;
-            let outlines = Outline::read(font, glyph, curve_mode)?;
-            let mut masters: Vec<Option<GlyphInstance>> = master_order
-                .iter()
-                .map(|&src_m| {
-                    outlines[src_m]
-                        .as_ref()
-                        .map(|outline| {
-                            outline.to_ir().map_err(|e| {
-                                Error::InvalidSource(format!("invalid path in '{glyph_name}': {e}"))
-                            })
-                        })
-                        .transpose()
-                })
-                .collect::<Result<_>>()?;
-            if let Some(synth) = synth_plan.as_ref() {
-                let synth_masters =
-                    execute_schedule_for_masters(synth, glyph_name.as_str(), &masters, scratch)?;
-                masters.reserve(synth_masters.len());
-                masters.extend(synth_masters.into_iter().map(Some));
-            }
-            Ok(ProcessedGlyph {
-                masters,
-                processed: true,
-            })
+            Ok((idx, Outline::read(font, glyph, curve_mode)?))
         })
-        .collect::<Result<_>>()?;
-
-    let glyphs_processed = processed.iter().filter(|p| p.processed).count();
-    let glyph_pool: MasterGlyphPool = processed.into_iter().map(|p| p.masters).collect();
-    Ok(LoadedMasterPool {
-        total_masters,
-        glyph_pool: Arc::new(glyph_pool),
-        glyphs_processed,
-    })
+        .collect::<Result<HashMap<_, _>>>()
 }
 
 fn prepare_target_job(
@@ -398,8 +348,9 @@ fn prepare_target_job(
         diag_path: &output_path,
         family_name_override: family_name.as_deref(),
         space: &target_space,
+        design_space: Arc::clone(&loaded.design_space),
         master_order,
-        total_masters: loaded.total_masters,
+        total_masters: loaded.design_space.masters.len(),
         glyph_pool: Arc::clone(&loaded.glyph_pool),
         glyph_specs: glyphs,
         fea_content: features_fea,
