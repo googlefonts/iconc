@@ -21,8 +21,10 @@ use std::sync::Arc;
 use write_fonts::FontBuilder;
 use write_fonts::read::FontRef;
 
+/// Default number of fonts built concurrently.
+///
 /// `fontc` uses all cores for most of a font. A second font fills the gaps; more only take memory.
-const PARALLEL_FONTS: usize = 2;
+pub(crate) const DEFAULT_PARALLEL_FONTS: usize = 2;
 
 /// `PUSHW 511, SCANCTRL, PUSHB 4, SCANTYPE`: keeps thin strokes from breaking up at small sizes.
 /// Same as `gftools fix-nonhinting`.
@@ -52,6 +54,11 @@ pub struct Compiler<'a> {
     /// Codepoints to use instead of the file in the manifest.
     pub codepoints: Option<CodepointMap>,
     pub curve_mode: CurveMode,
+    /// Number of target fonts to compile in parallel (must be at least 1; default: `2`).
+    ///
+    /// Distinct from `RAYON_NUM_THREADS`, which limits `fontc`'s inner thread pool used while
+    /// compiling each font.
+    pub parallel_fonts: usize,
     /// Reads the manifests and everything they refer to.
     pub files: &'a (dyn FileReader + Sync),
     /// Parses the codepoints files of the manifests.
@@ -66,6 +73,7 @@ impl Default for Compiler<'_> {
             source: None,
             codepoints: None,
             curve_mode: CurveMode::default(),
+            parallel_fonts: DEFAULT_PARALLEL_FONTS,
             files: &StdFileReader,
             parse_codepoints: &parse_nam,
         }
@@ -108,8 +116,15 @@ impl Compiler<'_> {
     /// # Errors
     /// Fails if any target cannot be built.
     pub fn compile(&self) -> Result<Vec<BuiltFont>> {
-        let pool = (ThreadPoolBuilder::new().num_threads(PARALLEL_FONTS).build())
-            .map_err(io::Error::other)?;
+        if self.parallel_fonts == 0 {
+            return Err(Error::InvalidConfig(
+                "parallel_fonts must be at least 1".to_owned(),
+            ));
+        }
+        let pool = (ThreadPoolBuilder::new()
+            .num_threads(self.parallel_fonts)
+            .build())
+        .map_err(io::Error::other)?;
         let mut fonts = Vec::new();
         for manifest in self.load_manifests()? {
             let sources = self.load_sources(&manifest)?;
@@ -571,5 +586,20 @@ mod tests {
             ("Icons.glyphs", source(&endless)),
         ]);
         assert_eq!(error(compiler(&files)), "'a' is a component of itself");
+    }
+
+    #[test]
+    fn validates_and_uses_parallel_fonts() {
+        let files = files(json!({}));
+        let mut zero = compiler(&files);
+        zero.parallel_fonts = 0;
+        assert_eq!(
+            zero.compile().unwrap_err().to_string(),
+            "parallel_fonts must be at least 1"
+        );
+
+        let mut single = compiler(&files);
+        single.parallel_fonts = 1;
+        assert_eq!(single.compile().unwrap().len(), 1);
     }
 }
