@@ -4,7 +4,7 @@ use crate::codepoints::CodepointMap;
 use crate::manifest::{Conditions, GlyphFilter, Manifest, Target};
 use crate::masters::DesignSpace;
 use fontdrasil::coords::UserCoord;
-use fontdrasil::types::{Axes, GlyphName, Tag};
+use fontdrasil::types::{Axes, GlyphName};
 use fontir::ir::{Condition, Rule, Substitution, VariableFeature};
 use glyphs_reader::Font;
 use indexmap::IndexMap;
@@ -250,12 +250,24 @@ fn ligatures(manifest: &Manifest, target: &Target, glyphs: &TargetGlyphs) -> Str
             ligatures.entry(input.join(" ")).or_insert(glyph);
         }
     }
-    let mut code = String::from("languagesystem DFLT dflt;\nlanguagesystem latn dflt;\n");
-    code.push_str("feature rlig {\n");
+    let mut code = String::new();
+    for &(script, language) in &manifest.features.languagesystems {
+        let script = script.to_string();
+        let language = language.to_string();
+        let _ = writeln!(
+            code,
+            "languagesystem {} {};",
+            script.trim_end(),
+            language.trim_end()
+        );
+    }
+    let feature = manifest.features.ligatures.to_string();
+    let feature = feature.trim_end();
+    let _ = writeln!(code, "feature {feature} {{");
     for (input, glyph) in ligatures {
         let _ = writeln!(code, "  sub {input} by {glyph};");
     }
-    code.push_str("} rlig;\n");
+    let _ = writeln!(code, "}} {feature};");
     code
 }
 
@@ -373,7 +385,7 @@ fn apply_rules(
     });
     variations.retain(|rule| !rule.substitutions.is_empty());
     (!variations.is_empty()).then(|| VariableFeature {
-        features: vec![Tag::new(b"rclt")],
+        features: vec![manifest.features.rules],
         rules: variations,
     })
 }
@@ -384,6 +396,7 @@ mod tests {
     use crate::masters::DesignSpace;
     use crate::testing::{font, manifest, squares};
     use fontdrasil::coords::DesignCoord;
+    use fontdrasil::types::Tag;
     use serde_json::{Value, json};
 
     fn target(glyphs: Value) -> Value {
@@ -614,6 +627,38 @@ feature rlig {
   sub \\one \\zero \\k by \\_10k;
 } rlig;
 "
+        );
+    }
+
+    #[test]
+    fn uses_configured_feature_and_languagesystem_tags() {
+        let target_plan = plan(
+            &["h=h", "o=o", "m=m", "e=e", "home", "home.fill"],
+            json!({
+                "features": {
+                    "ligatures": "liga",
+                    "rules": "rvrn",
+                    "languagesystems": [["DFLT", "dflt"], ["arab", "ARA"]],
+                },
+                "rules": {
+                    "auto": [{ "if": { "FILL": [0.99, null] }, "variant": "fill" }],
+                },
+            }),
+            &CodepointMap::new(),
+        );
+        assert_eq!(
+            target_plan.ligatures,
+            "\
+languagesystem DFLT dflt;
+languagesystem arab ARA;
+feature liga {
+  sub \\h \\o \\m \\e by \\home;
+} liga;
+"
+        );
+        assert_eq!(
+            target_plan.variations.unwrap().features,
+            [Tag::new(b"rvrn")]
         );
     }
 

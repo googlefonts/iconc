@@ -95,7 +95,7 @@ impl IconSource {
         // `iconc` generates its own ligature FEA; keep source `userData` from enabling `fontc`'s
         // automatic feature writers.
         metadata.misc.feature_generation = Some(Vec::new());
-        let is_unhinted = metadata.misc.gasp.is_empty();
+        let is_unhinted = manifest.unhinted && metadata.misc.gasp.is_empty();
         if is_unhinted {
             metadata.misc.gasp.push(GaspRange {
                 range_max_ppem: u16::MAX,
@@ -357,8 +357,10 @@ fn stat_axes(manifest: &Manifest, axes: &Axes) -> Vec<StatAxis> {
                     min_value: None,
                     max_value: None,
                     linked_value: label.linked.map(Into::into),
-                    elidable: UserCoord::new(label.value) == axis.default,
-                    older_sibling: false,
+                    elidable: label
+                        .elidable
+                        .unwrap_or_else(|| UserCoord::new(label.value) == axis.default),
+                    older_sibling: label.older_sibling,
                 })
                 .collect();
             StatAxis {
@@ -426,6 +428,40 @@ mod tests {
 
         let labeled = icon_source(&raw, json!({}));
         assert_eq!(labeled.0.metadata.misc.stat_axes[1].labels.len(), 2);
+    }
+
+    #[test]
+    fn honors_unhinted_and_stat_label_flags() {
+        let raw = source(&squares(&["home"]));
+        let default = icon_source(&raw, json!({}));
+        assert!(default.is_unhinted());
+        assert!(!default.0.metadata.misc.gasp.is_empty());
+
+        let hinted = icon_source(
+            &raw,
+            json!({
+                "unhinted": false,
+                "axes": {
+                    "FILL": { "min": 0, "default": 0, "max": 1, "map": [[0, 0], [1, 100]] },
+                    "wght": {
+                        "min": 400,
+                        "default": 400,
+                        "max": 700,
+                        "stat": [
+                            { "name": "Regular", "value": 400, "elidable": false, "older_sibling": true },
+                            { "name": "Bold", "value": 700, "elidable": true },
+                        ],
+                    },
+                },
+            }),
+        );
+        assert!(!hinted.is_unhinted());
+        assert!(hinted.0.metadata.misc.gasp.is_empty());
+        let labels = &hinted.0.metadata.misc.stat_axes[1].labels;
+        assert!(!labels[0].elidable);
+        assert!(labels[0].older_sibling);
+        assert!(labels[1].elidable);
+        assert!(!labels[1].older_sibling);
     }
 
     #[test]
