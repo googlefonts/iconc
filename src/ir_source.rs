@@ -149,21 +149,41 @@ impl IconFont {
     fn global_metrics(&self) -> Result<GlobalMetrics, Error> {
         let font = &self.shared.font;
         let mut metrics = GlobalMetricsBuilder::new();
+        let mut source_metrics: Option<Vec<GlobalMetrics>> = None;
+        let origin = NormalizedLocation::new();
         for (location, master) in &self.masters {
-            // Derived masters come after the ones of the source, and have no metrics.
             if let Some(master) = font.masters.get(*master) {
                 populate_master_global_metrics(&mut metrics, location, font, master, None);
-                // There is no `vhea` table, so `MVAR` must not vary its values.
-                for metric in [
-                    GlobalMetric::VheaAscender,
-                    GlobalMetric::VheaDescender,
-                    GlobalMetric::VheaLineGap,
-                    GlobalMetric::VheaCaretSlopeRise,
-                    GlobalMetric::VheaCaretSlopeRun,
-                    GlobalMetric::VheaCaretOffset,
-                ] {
-                    metrics.set(metric, location.clone(), 0.0);
+            } else {
+                // Derived masters come after the ones of the source; blend their global metrics
+                // with the same DesignSpace weights used for outlines.
+                let drawn = match &source_metrics {
+                    Some(drawn) => drawn,
+                    None => source_metrics.insert(source_global_metrics(font, &origin)?),
+                };
+                let weights = &self.shared.space.masters[*master].weights;
+                if let Some(first) = drawn.first() {
+                    for (&metric, _) in first.iter() {
+                        let value: f64 = weights
+                            .iter()
+                            .map(|&(src, weight)| {
+                                drawn[src].get(metric, &origin).into_inner() * weight
+                            })
+                            .sum();
+                        metrics.set(metric, location.clone(), value);
+                    }
                 }
+            }
+            // There is no `vhea` table, so `MVAR` must not vary its values.
+            for metric in [
+                GlobalMetric::VheaAscender,
+                GlobalMetric::VheaDescender,
+                GlobalMetric::VheaLineGap,
+                GlobalMetric::VheaCaretSlopeRise,
+                GlobalMetric::VheaCaretSlopeRun,
+                GlobalMetric::VheaCaretOffset,
+            ] {
+                metrics.set(metric, location.clone(), 0.0);
             }
         }
         metrics.build(&self.metadata.axes)
@@ -256,6 +276,21 @@ impl Source for IconSource {
     fn create_color_glyphs_work(&self) -> Result<Box<IrWork>, Error> {
         Ok(self.work(WorkId::PaintGraph, Vec::new(), |_, _| Ok(())))
     }
+}
+
+/// Computes the resolved global metrics of each drawn master in `font`.
+fn source_global_metrics(
+    font: &Font,
+    origin: &NormalizedLocation,
+) -> Result<Vec<GlobalMetrics>, Error> {
+    let empty_axes = Axes::default();
+    (font.masters.iter())
+        .map(|master| {
+            let mut builder = GlobalMetricsBuilder::new();
+            populate_master_global_metrics(&mut builder, origin, font, master, None);
+            builder.build(&empty_axes)
+        })
+        .collect()
 }
 
 /// A function as a unit of `fontc` work.
@@ -488,5 +523,38 @@ mod tests {
                 "{metric:?}: {deltas:?}"
             );
         }
+    }
+
+    #[test]
+    fn blends_global_metrics_for_derived_masters() {
+        let raw = source(&squares(&["home"]))
+            .replace(
+                "id = regular;",
+                "customParameters = ({ name = typoAscender; value = 800; }); id = regular;",
+            )
+            .replace(
+                "id = bold;",
+                "customParameters = ({ name = typoAscender; value = 900; }, { name = vheaVertAscender; value = 700; }); id = bold;",
+            )
+            .replace(
+                "id = filled;",
+                "customParameters = ({ name = typoAscender; value = 800; }); id = filled;",
+            );
+        let src = icon_source(
+            &raw,
+            json!({
+                "mappings": {
+                    // Weights: 0.5 * Bold (900) + 1.0 * Filled (800) - 0.5 * Regular (800) = 850.
+                    "Bold Filled": { "in": { "FILL": 100, "wght": 700 }, "out": { "wght": 550 } },
+                },
+            }),
+        );
+        let metrics = src.0.global_metrics().unwrap();
+        let bold_filled = &src.0.masters[3].0;
+        assert_eq!(
+            metrics.get(GlobalMetric::Os2TypoAscender, bold_filled).0,
+            850.0
+        );
+        assert_eq!(metrics.get(GlobalMetric::VheaAscender, bold_filled).0, 0.0);
     }
 }

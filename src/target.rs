@@ -151,6 +151,15 @@ fn aliases<'a>(
         .collect()
 }
 
+/// Appends `codepoints` to `target`, skipping any already present while preserving order.
+fn extend_unique(target: &mut Vec<u32>, codepoints: impl IntoIterator<Item = u32>) {
+    for codepoint in codepoints {
+        if !target.contains(&codepoint) {
+            target.push(codepoint);
+        }
+    }
+}
+
 /// Picks and names the glyphs of a target, and assigns their codepoints.
 fn select_glyphs(
     font: &Font,
@@ -167,10 +176,11 @@ fn select_glyphs(
         .map(|(source, name)| {
             let own = drawn(&name).or_else(|| drawn(&font.glyph_order[source]));
             let own = own.cloned().unwrap_or_default();
-            let codepoints = match listed(&name) {
-                Some(listed) if !is_text(&own) => listed.collect(),
-                _ => own,
-            };
+            let mut codepoints = Vec::new();
+            match listed(&name) {
+                Some(listed) if !is_text(&own) => extend_unique(&mut codepoints, listed),
+                _ => extend_unique(&mut codepoints, own),
+            }
             (GlyphName::from(name), TargetGlyph { source, codepoints })
         })
         .collect();
@@ -178,7 +188,7 @@ fn select_glyphs(
         if find_glyph(&glyphs, alias).is_none()
             && let Some(listed) = listed(alias)
         {
-            glyphs[&glyph].codepoints.extend(listed);
+            extend_unique(&mut glyphs[&glyph].codepoints, listed);
         }
     }
     glyphs
@@ -331,25 +341,33 @@ fn apply_rules(
     // The first rule for a variant gets it, unless it is never true.
     auto.sort_by_key(|(conditions, _)| conditions.is_none());
     let mut matched = HashSet::new();
+    let mut unused = HashSet::new();
     let mut rules: Vec<(_, Substitutions)> = Vec::new();
     for (conditions, rule) in auto {
-        let subs = glyphs.keys().filter_map(|glyph| {
+        let mut subs = Vec::new();
+        for glyph in glyphs.keys() {
             let (icon, variant) = split_variant(glyph.as_str());
             let has = |variant| glyphs.contains_key(format!("{icon}.{variant}").as_str());
-            let is_match = variant == rule.variant
+            if variant == rule.variant
                 && glyphs.contains_key(icon)
-                && !manual_icons.contains(icon)
                 && rule.requires.as_ref().is_none_or(has)
-                && matched.insert(glyph.clone());
-            is_match.then(|| (GlyphName::from(icon), glyph.clone()))
-        });
-        rules.push((conditions, subs.collect()));
+                && matched.insert(glyph.clone())
+            {
+                if manual_icons.contains(icon) {
+                    // `manual` rules override `auto` rules for this icon; prune the skipped
+                    // variant unless a manual rule, alias, or codepoint keeps it.
+                    unused.insert(glyph.clone());
+                } else {
+                    subs.push((GlyphName::from(icon), glyph.clone()));
+                }
+            }
+        }
+        rules.push((conditions, subs));
     }
     rules.extend(manual);
 
     let mut variations = Vec::new();
     let mut drawings = HashMap::new();
-    let mut unused = HashSet::new();
     let mut used: HashSet<GlyphName> = (aliases(manifest, target, glyphs).into_iter())
         .map(|(_, glyph)| glyph)
         .collect();
@@ -561,6 +579,27 @@ mod tests {
             ("moon", &[]),
         ];
         assert_eq!(codepoints, expected);
+    }
+
+    #[test]
+    fn deduplicates_codepoints_on_the_same_glyph() {
+        let listed = CodepointMap::from([
+            ("home".to_owned(), vec!['\u{E001}', '\u{E001}']),
+            ("house".to_owned(), vec!['\u{E001}', '\u{E002}']),
+            ("dwelling".to_owned(), vec!['\u{E002}', '\u{E003}']),
+        ]);
+        let glyphs = plan(
+            &["home"],
+            json!({
+                "aliases": {
+                    "house": "home",
+                    "dwelling": "home",
+                },
+            }),
+            &listed,
+        )
+        .glyphs;
+        assert_eq!(glyphs["home"].codepoints, [0xE001, 0xE002, 0xE003]);
     }
 
     #[test]
@@ -856,10 +895,13 @@ feature liga {
                 "wght 600..: d > d.special",
             ]
         );
+        // `d.fill` is skipped by `auto` because `d` has manual rules, and no manual rule, alias,
+        // or codepoint references it, so it is pruned.
+        assert!(!full.glyphs.contains_key("d.fill"));
 
         // Without `FILL`, which is 0 by default:
         // - `FILL >= 0.99` is false, so `a.fill` and `d.falt` go away.
-        // - `d.fill` stays, because `auto` rules leave the icons of `manual` rules alone.
+        // - `d.fill` is pruned as an unreferenced variant of a manual-rule icon.
         // - `FILL <= 0.99` and `FILL <= 0.5` are always true, so `b` and `f` take the drawings of
         //   their variants, which go away.
         let drop_fill = plan(
@@ -872,7 +914,7 @@ feature liga {
         );
         assert!(!drop_fill.glyphs.contains_key("a.fill"));
         assert!(!drop_fill.glyphs.contains_key("d.falt"));
-        assert!(drop_fill.glyphs.contains_key("d.fill"));
+        assert!(!drop_fill.glyphs.contains_key("d.fill"));
         assert!(!drop_fill.glyphs.contains_key("b.sharp"));
         assert!(!drop_fill.glyphs.contains_key("f.outline"));
         assert_eq!(names[drop_fill.glyphs["b"].source], "b.sharp");
@@ -957,6 +999,49 @@ feature liga {
             }),
         );
         assert_eq!(picked, ["star", "star.fill", "star_border"]);
+    }
+
+    #[test]
+    fn keeps_manual_icon_variants_referenced_by_rules_aliases_or_codepoints() {
+        let rules = json!({
+            "manual": {
+                "a_manual": { "if": { "wght": [600, null] }, "sub": { "a": "a.fill" } },
+                "b_manual": { "if": { "wght": [600, null] }, "sub": { "b": "b.alt" } },
+                "c_manual": { "if": { "wght": [600, null] }, "sub": { "c": "c.alt" } },
+                "d_manual": { "if": { "wght": [600, null] }, "sub": { "d": "d.alt" } },
+            },
+            "auto": [
+                { "if": { "FILL": [0.99, null] }, "variant": "fill" },
+            ],
+        });
+        let result = plan(
+            &[
+                "a",
+                "a.fill",
+                "b",
+                "b.alt",
+                "b.fill",
+                "c",
+                "c.alt",
+                "c.fill=\u{E001}",
+                "d",
+                "d.alt",
+                "d.fill",
+            ],
+            json!({
+                "aliases": { "b_solid": "b.fill" },
+                "rules": rules,
+            }),
+            &CodepointMap::new(),
+        );
+        // `a.fill` is kept because a manual rule references it.
+        assert!(result.glyphs.contains_key("a.fill"));
+        // `b.fill` is kept because an alias targets it.
+        assert!(result.glyphs.contains_key("b.fill"));
+        // `c.fill` is kept because it carries a codepoint.
+        assert!(result.glyphs.contains_key("c.fill"));
+        // `d.fill` is pruned because nothing references it.
+        assert!(!result.glyphs.contains_key("d.fill"));
     }
 
     #[test]
