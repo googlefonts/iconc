@@ -53,3 +53,21 @@ fn reports_errors() {
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(message.starts_with("error: missing.json: "), "{message}");
 }
+
+#[test]
+fn accepts_and_validates_parallel_fonts() {
+    let bad = iconc(&["iconc_example.json", "--parallel-fonts", "0"]);
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8(bad.stderr).unwrap();
+    assert!(stderr.contains("must be at least 1"), "{stderr}");
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("parallel-1");
+    let ok = iconc(&[
+        "iconc_example.json",
+        "--parallel-fonts",
+        "1",
+        "-o",
+        dir.to_str().unwrap(),
+    ]);
+    assert!(ok.status.success(), "{ok:?}");
+}

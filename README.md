@@ -65,6 +65,7 @@ iconc [OPTIONS] <MANIFEST>...
   -i, --source <PATH>       Glyphs source to use instead of the one in the manifest
       --codepoints <PATH>   Codepoints file to use instead of the one in the manifest
       --tt-curves <MODE>    How cubic curves become quadratic [default: fontc]
+      --parallel-fonts <N>  Number of target fonts to compile in parallel [default: 2]
 ```
 
 `--tt-curves` is `fontc` or `builtin`:
@@ -74,8 +75,10 @@ iconc [OPTIONS] <MANIFEST>...
   fewer points. The curves stay close to those that a source editor converts,
   which helps to move existing fonts to `fontc`.
 
-Two environment variables are useful too: `RAYON_NUM_THREADS` limits the threads
-of each font, of which two are built at a time. `SOURCE_DATE_EPOCH` makes builds
+`--parallel-fonts` controls how many target fonts compile at the same time
+(default `2`, must be at least `1`). Two environment variables are useful too:
+`RAYON_NUM_THREADS` limits `fontc`'s inner thread pool used while compiling each
+font (distinct from `--parallel-fonts`), and `SOURCE_DATE_EPOCH` makes builds
 reproducible.
 
 ## Glyph names
