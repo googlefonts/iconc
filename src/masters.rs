@@ -154,7 +154,7 @@ fn read_axis(name: &str, tag: Tag, config: &AxisConfig) -> Result<Axis> {
         min,
         default,
         max,
-        hidden: false,
+        hidden: config.hidden,
         converter,
         localized_names: HashMap::new(),
     })
@@ -227,6 +227,19 @@ mod tests {
             "wght": { "min": 400, "default": 400, "max": 700 },
         } }));
         assert_eq!(filled.unwrap().default_master, 2);
+    }
+
+    #[test]
+    fn reads_hidden_axis_flag() {
+        let default = space(json!({})).unwrap();
+        assert!(!default.axes.get(&Tag::new(b"FILL")).unwrap().hidden);
+        let hidden = space(json!({ "axes": {
+            "FILL": { "min": 0, "default": 0, "max": 1, "hidden": true, "map": [[0, 0], [1, 100]] },
+            "wght": { "min": 400, "default": 400, "max": 700 },
+        } }))
+        .unwrap();
+        assert!(hidden.axes.get(&Tag::new(b"FILL")).unwrap().hidden);
+        assert!(!hidden.axes.get(&Tag::new(b"wght")).unwrap().hidden);
     }
 
     #[test]

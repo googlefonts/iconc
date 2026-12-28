@@ -395,6 +395,79 @@ mod tests {
     }
 
     #[test]
+    fn honors_optional_manifest_policies() {
+        let fonts = build(json!({
+            "unhinted": false,
+            "features": {
+                "ligatures": "liga",
+                "rules": "rvrn",
+                "languagesystems": [["DFLT", "dflt"]],
+            },
+            "axes": {
+                "FILL": { "min": 0, "default": 0, "max": 1, "hidden": true, "map": [[0, 0], [1, 100]] },
+                "wght": {
+                    "min": 400,
+                    "default": 400,
+                    "max": 700,
+                    "stat": [
+                        { "name": "Regular", "value": 400, "elidable": false, "older_sibling": true },
+                        { "name": "Bold", "value": 700, "elidable": true },
+                    ],
+                },
+            },
+            "rules": { "auto": [{ "if": { "FILL": [0.99, null] }, "variant": "fill" }] },
+        }));
+        let font = FontRef::new(&fonts[0].bytes).unwrap();
+
+        assert!(font.table_data(Tag::new(b"gasp")).is_none());
+        assert!(font.table_data(Tag::new(b"prep")).is_none());
+
+        assert!(font.axes().get(0).unwrap().is_hidden());
+        assert!(!font.axes().get(1).unwrap().is_hidden());
+
+        let features = font
+            .gsub()
+            .unwrap()
+            .feature_list()
+            .unwrap()
+            .feature_records();
+        for tag in ["liga", "rvrn"] {
+            assert!(
+                features.iter().any(|feature| feature.feature_tag() == tag),
+                "no {tag}"
+            );
+        }
+        for tag in ["rlig", "rclt"] {
+            assert!(
+                features.iter().all(|feature| feature.feature_tag() != tag),
+                "unexpected {tag}"
+            );
+        }
+
+        let labels = font
+            .stat()
+            .unwrap()
+            .offset_to_axis_values()
+            .unwrap()
+            .unwrap();
+        let flags: Vec<_> = labels
+            .axis_values()
+            .iter()
+            .map(|label| match label.unwrap() {
+                AxisValue::Format1(label) => (label.value().to_f64(), label.flags()),
+                _ => panic!("unexpected format"),
+            })
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                (400.0, AxisValueTableFlags::OLDER_SIBLING_FONT_ATTRIBUTE),
+                (700.0, AxisValueTableFlags::ELIDABLE_AXIS_VALUE_NAME),
+            ]
+        );
+    }
+
+    #[test]
     fn builds_targets_with_other_names_and_fewer_axes() {
         let fonts = build(json!({
             "rules": { "auto": [{ "if": { "FILL": [0.99, null] }, "variant": "fill" }] },

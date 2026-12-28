@@ -101,12 +101,33 @@ Paths are relative to the manifest. Unknown fields are errors.
 | :--- | :--- |
 | `source` | `.glyphspackage` or `.glyphs` source |
 | `codepoints` | [Codepoints file](#codepoints). Icons that it does not list keep the codepoints of the source |
+| `unhinted` | Synthesize unhinted `gasp` and `prep` tables when the source has no `gasp` table (default: `true`) |
+| [`features`](#features) | OpenType GSUB feature and `languagesystem` tags |
 | [`axes`](#axes) | Every axis of the source |
 | [`mappings`](#mappings) | Extra masters, derived from the others |
 | [`rules`](#rules) | Substitutions that depend on the axes (`rclt`) |
 | `aliases` | Other names of icons: `alias → icon`. An icon gets the ligatures and codepoints of its aliases |
 | [`targets`](#targets) | The fonts to build |
 | [`presets`](#targets) | Glyph filters for targets to share |
+
+### Features
+
+All fields are optional:
+
+```json
+"features": {
+  "ligatures": "rlig",
+  "rules": "rclt",
+  "languagesystems": [["DFLT", "dflt"], ["latn", "dflt"]]
+}
+```
+
+- `ligatures` is the OpenType feature tag for generated icon ligatures (default:
+  `rlig`).
+- `rules` is the OpenType feature tag for axis-dependent substitution rules
+  (default: `rclt`).
+- `languagesystems` lists `[script, language]` tag pairs emitted as
+  `languagesystem` statements (default: `[["DFLT", "dflt"], ["latn", "dflt"]]`).
 
 ### Axes
 
@@ -115,6 +136,7 @@ Paths are relative to the manifest. Unknown fields are errors.
   "min": 100,
   "default": 400,
   "max": 700,
+  "hidden": false,
   "map": [[100, 28], [400, 80], [700, 126]],
   "stat": [
     { "name": "Regular", "value": 400, "linked": 700 },
@@ -124,10 +146,12 @@ Paths are relative to the manifest. Unknown fields are errors.
 ```
 
 - `min`, `default`, and `max` are in user space, the values that people use.
+- `hidden` marks the axis as hidden in `fvar` (default: `false`).
 - `map` has the values of the source for them, as `[user, source]` pairs. Leave
   it out if they are the same.
-- `stat` has the names of values for the `STAT` table. The name of the default
-  value is elidable.
+- `stat` has the names of values for the `STAT` table. Each label accepts
+  optional `linked` (style-linked value), `elidable` (defaults to whether
+  `value` equals the axis `default`), and `older_sibling` (default: `false`).
 
 The source needs a master at the default of all axes. None of its masters can be
 outside of `min` and `max`, unless these are the same.
@@ -248,8 +272,9 @@ iconc = { git = "https://github.com/googlefonts/iconc", default-features = false
   anchors, `GDEF` categories, `COLR`/`CPAL`, and custom `.fea` code from the
   Glyphs source are not compiled.
 - Vertical metrics and variation sequences (`.uv001`) of the source are not used.
-- Fonts are not hinted. Unless the source has a `gasp` table, they get the
-  `gasp` and `prep` tables for this.
+- Fonts are not hinted. By default (`"unhinted": true`), unless the source has
+  a `gasp` table, they get unhinted `gasp` and `prep` tables. Set
+  `"unhinted": false` to skip synthesizing them.
 - A mapping skips icons that are not drawn in all masters it is derived from.
 
 ## Development
