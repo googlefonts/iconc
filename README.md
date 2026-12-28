@@ -64,16 +64,8 @@ iconc [OPTIONS] <MANIFEST>...
   -o, --output-dir <DIR>    Directory for the fonts [default: build]
   -i, --source <PATH>       Glyphs source to use instead of the one in the manifest
       --codepoints <PATH>   Codepoints file to use instead of the one in the manifest
-      --tt-curves <MODE>    How cubic curves become quadratic [default: fontc]
       --parallel-fonts <N>  Number of target fonts to compile in parallel [default: 2]
 ```
-
-`--tt-curves` is `fontc` or `builtin`:
-
-- `fontc` leaves cubic curves to `fontc`, which uses the cu2qu algorithm.
-- `builtin` rounds outlines to whole units first, keeps end tangents, and uses
-  fewer points. The curves stay close to those that a source editor converts,
-  which helps to move existing fonts to `fontc`.
 
 `--parallel-fonts` controls how many target fonts compile at the same time
 (default `2`, must be at least `1`). Two environment variables are useful too:

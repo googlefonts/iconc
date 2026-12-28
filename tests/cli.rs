@@ -15,28 +15,19 @@ fn iconc(args: &[&str]) -> Output {
 
 #[test]
 fn builds_the_example() {
-    for curves in ["builtin", "fontc"] {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(curves);
-        let args = [
-            "iconc_example.json",
-            "--tt-curves",
-            curves,
-            "-o",
-            dir.to_str().unwrap(),
-        ];
-        let output = iconc(&args);
-        assert!(output.status.success(), "{output:?}");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let output = iconc(&["iconc_example.json", "-o", dir.to_str().unwrap()]);
+    assert!(output.status.success(), "{output:?}");
 
-        let path = dir.join("IconcExample[FILL].ttf");
-        assert_eq!(
-            String::from_utf8(output.stdout).unwrap(),
-            format!("{}\n", path.display())
-        );
-        let bytes = fs::read(path).unwrap();
-        let font = FontRef::new(&bytes).unwrap();
-        assert!(font.charmap().map('\u{E88A}').is_some());
-        assert_eq!(font.axes().get(0).unwrap().tag().to_string(), "FILL");
-    }
+    let path = dir.join("IconcExample[FILL].ttf");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{}\n", path.display())
+    );
+    let bytes = fs::read(path).unwrap();
+    let font = FontRef::new(&bytes).unwrap();
+    assert!(font.charmap().map('\u{E88A}').is_some());
+    assert_eq!(font.axes().get(0).unwrap().tag().to_string(), "FILL");
 }
 
 #[test]

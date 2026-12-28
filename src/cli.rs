@@ -3,7 +3,7 @@
 use crate::codepoints::CodepointsParser;
 use crate::compiler::DEFAULT_PARALLEL_FONTS;
 use crate::files::{Files, at};
-use crate::{Compiler, CurveMode, Result};
+use crate::{Compiler, Result};
 use clap::Parser;
 use glyphs_reader::FileReader;
 use std::fs;
@@ -38,10 +38,6 @@ pub struct CliArgs {
     /// Codepoints file to use instead of the one in the manifest.
     #[arg(long, value_name = "PATH")]
     pub codepoints: Option<PathBuf>,
-
-    /// How cubic curves become quadratic.
-    #[arg(long, value_enum, default_value_t)]
-    pub tt_curves: CurveMode,
 
     /// Number of target fonts to compile in parallel (distinct from RAYON_NUM_THREADS, which
     /// limits threads within each font).
@@ -100,7 +96,6 @@ impl CliArgs {
             targets: self.targets,
             source: self.source,
             codepoints,
-            curve_mode: self.tt_curves,
             parallel_fonts: self.parallel_fonts,
             files,
             parse_codepoints,

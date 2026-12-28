@@ -375,7 +375,6 @@ fn stat_axes(manifest: &Manifest, axes: &Axes) -> Vec<StatAxis> {
 mod tests {
     use super::*;
     use crate::codepoints::CodepointMap;
-    use crate::outline::CurveMode;
     use crate::testing::{manifest, source, squares};
     use serde_json::{Value, json};
 
@@ -386,10 +385,7 @@ mod tests {
         font.default_master_idx = space.default_master;
         let target = &manifest.targets["icons"];
         let plan = TargetPlan::new(&font, &space, &manifest, target, &CodepointMap::new());
-        let outlines = HashMap::from([(
-            0,
-            Outline::read(&font, &font.glyphs["home"], CurveMode::Fontc).unwrap(),
-        )]);
+        let outlines = HashMap::from([(0, Outline::read(&font, &font.glyphs["home"]).unwrap())]);
         font.glyphs.clear();
         let shared = Arc::new(SharedSource {
             font,
