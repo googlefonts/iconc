@@ -86,13 +86,15 @@ impl Outline {
         Ok(outlines)
     }
 
-    /// Whether both have the same sequence of on-curve and off-curve points.
+    /// Whether both have the same contour count and sequence of node kinds.
     fn is_compatible(&self, other: &Self) -> bool {
-        let points = |outline: &Self| -> Vec<Vec<bool>> {
-            let is_on_curve = |contour: &Vec<Node>| contour.iter().map(Node::is_on_curve).collect();
-            outline.contours.iter().map(is_on_curve).collect()
-        };
-        points(self) == points(other)
+        self.contours.len() == other.contours.len()
+            && self.contours.iter().zip(&other.contours).all(|(a, b)| {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(x, y)| NodeKind::from(x.node_type) == NodeKind::from(y.node_type))
+            })
     }
 
     /// Adds up the drawings of `masters` by weight; `None` if one of them is missing.
@@ -237,6 +239,29 @@ fn start_of(nodes: &[Node]) -> usize {
     }
 }
 
+/// Segment/point kind used for master compatibility checks.
+///
+/// Smooth and corner variants of the same segment kind emit identical path commands and are
+/// compatible across masters, whereas cubic, quadratic, line, and off-curve nodes are not.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum NodeKind {
+    Line,
+    Curve,
+    QCurve,
+    OffCurve,
+}
+
+impl From<NodeType> for NodeKind {
+    fn from(node_type: NodeType) -> Self {
+        match node_type {
+            NodeType::Line | NodeType::LineSmooth => Self::Line,
+            NodeType::Curve | NodeType::CurveSmooth => Self::Curve,
+            NodeType::QCurve | NodeType::QCurveSmooth => Self::QCurve,
+            NodeType::OffCurve => Self::OffCurve,
+        }
+    }
+}
+
 fn to_path(nodes: &[Node]) -> std::result::Result<BezPath, PathConversionError> {
     let mut path = GlyphPathBuilder::new(nodes.len());
     for node in nodes {
@@ -363,6 +388,41 @@ mod tests {
             error.to_string(),
             "component 'dot' is not drawn in master 'Regular'"
         );
+    }
+
+    #[test]
+    fn rejects_mixed_curve_kinds_and_allows_smooth_variants() {
+        let cubic = closed("(0,0,l),(33,0,o),(66,100,o),(100,100,c)");
+        let quad = closed("(0,0,l),(33,0,o),(66,100,o),(100,100,q)");
+        let mixed_curve = glyph("icon", 0, [&cubic, &cubic, &quad]);
+        for mode in [CurveMode::Fontc, CurveMode::Builtin] {
+            let error = read_with(std::slice::from_ref(&mixed_curve), "icon", mode).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "the masters of 'icon' are not compatible"
+            );
+        }
+
+        let lines = closed("(0,0,l),(100,0,l),(50,50,l)");
+        let qline = closed("(0,0,l),(100,0,l),(50,50,q)");
+        let mixed_line = glyph("icon", 0, [&lines, &lines, &qline]);
+        let error = read_with(&[mixed_line], "icon", CurveMode::Fontc).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the masters of 'icon' are not compatible"
+        );
+
+        let cubic_smooth = closed("(0,0,ls),(33,0,o),(66,100,o),(100,100,cs)");
+        let smooth_cubic = glyph("icon", 0, [&cubic, &cubic_smooth, &cubic]);
+        for mode in [CurveMode::Fontc, CurveMode::Builtin] {
+            read_with(std::slice::from_ref(&smooth_cubic), "icon", mode).unwrap();
+        }
+
+        let quad_smooth = closed("(0,0,ls),(33,0,o),(66,100,o),(100,100,qs)");
+        let smooth_quad = glyph("icon", 0, [&quad, &quad_smooth, &quad]);
+        for mode in [CurveMode::Fontc, CurveMode::Builtin] {
+            read_with(std::slice::from_ref(&smooth_quad), "icon", mode).unwrap();
+        }
     }
 
     #[test]
