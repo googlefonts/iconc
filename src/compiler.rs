@@ -21,8 +21,10 @@ use std::sync::Arc;
 use write_fonts::FontBuilder;
 use write_fonts::read::FontRef;
 
+/// Default number of fonts built concurrently.
+///
 /// `fontc` uses all cores for most of a font. A second font fills the gaps; more only take memory.
-const PARALLEL_FONTS: usize = 2;
+pub(crate) const DEFAULT_PARALLEL_FONTS: usize = 2;
 
 /// `PUSHW 511, SCANCTRL, PUSHB 4, SCANTYPE`: keeps thin strokes from breaking up at small sizes.
 /// Same as `gftools fix-nonhinting`.
@@ -51,6 +53,11 @@ pub struct Compiler<'a> {
     pub source: Option<PathBuf>,
     /// Codepoints to use instead of the file in the manifest.
     pub codepoints: Option<CodepointMap>,
+    /// Number of target fonts to compile in parallel (must be at least 1; default: `2`).
+    ///
+    /// Distinct from `RAYON_NUM_THREADS`, which limits `fontc`'s inner thread pool used while
+    /// compiling each font.
+    pub parallel_fonts: usize,
     /// Reads the manifests and everything they refer to.
     pub files: &'a (dyn FileReader + Sync),
     /// Parses the codepoints files of the manifests.
@@ -64,6 +71,7 @@ impl Default for Compiler<'_> {
             targets: Vec::new(),
             source: None,
             codepoints: None,
+            parallel_fonts: DEFAULT_PARALLEL_FONTS,
             files: &StdFileReader,
             parse_codepoints: &parse_nam,
         }
@@ -106,8 +114,15 @@ impl Compiler<'_> {
     /// # Errors
     /// Fails if any target cannot be built.
     pub fn compile(&self) -> Result<Vec<BuiltFont>> {
-        let pool = (ThreadPoolBuilder::new().num_threads(PARALLEL_FONTS).build())
-            .map_err(io::Error::other)?;
+        if self.parallel_fonts == 0 {
+            return Err(Error::InvalidConfig(
+                "parallel_fonts must be at least 1".to_owned(),
+            ));
+        }
+        let pool = (ThreadPoolBuilder::new()
+            .num_threads(self.parallel_fonts)
+            .build())
+        .map_err(io::Error::other)?;
         let mut fonts = Vec::new();
         for manifest in self.load_manifests()? {
             let sources = self.load_sources(&manifest)?;
@@ -392,6 +407,79 @@ mod tests {
     }
 
     #[test]
+    fn honors_optional_manifest_policies() {
+        let fonts = build(json!({
+            "unhinted": false,
+            "features": {
+                "ligatures": "liga",
+                "rules": "rvrn",
+                "languagesystems": [["DFLT", "dflt"]],
+            },
+            "axes": {
+                "FILL": { "min": 0, "default": 0, "max": 1, "hidden": true, "map": [[0, 0], [1, 100]] },
+                "wght": {
+                    "min": 400,
+                    "default": 400,
+                    "max": 700,
+                    "stat": [
+                        { "name": "Regular", "value": 400, "elidable": false, "older_sibling": true },
+                        { "name": "Bold", "value": 700, "elidable": true },
+                    ],
+                },
+            },
+            "rules": { "auto": [{ "if": { "FILL": [0.99, null] }, "variant": "fill" }] },
+        }));
+        let font = FontRef::new(&fonts[0].bytes).unwrap();
+
+        assert!(font.table_data(Tag::new(b"gasp")).is_none());
+        assert!(font.table_data(Tag::new(b"prep")).is_none());
+
+        assert!(font.axes().get(0).unwrap().is_hidden());
+        assert!(!font.axes().get(1).unwrap().is_hidden());
+
+        let features = font
+            .gsub()
+            .unwrap()
+            .feature_list()
+            .unwrap()
+            .feature_records();
+        for tag in ["liga", "rvrn"] {
+            assert!(
+                features.iter().any(|feature| feature.feature_tag() == tag),
+                "no {tag}"
+            );
+        }
+        for tag in ["rlig", "rclt"] {
+            assert!(
+                features.iter().all(|feature| feature.feature_tag() != tag),
+                "unexpected {tag}"
+            );
+        }
+
+        let labels = font
+            .stat()
+            .unwrap()
+            .offset_to_axis_values()
+            .unwrap()
+            .unwrap();
+        let flags: Vec<_> = labels
+            .axis_values()
+            .iter()
+            .map(|label| match label.unwrap() {
+                AxisValue::Format1(label) => (label.value().to_f64(), label.flags()),
+                _ => panic!("unexpected format"),
+            })
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                (400.0, AxisValueTableFlags::OLDER_SIBLING_FONT_ATTRIBUTE),
+                (700.0, AxisValueTableFlags::ELIDABLE_AXIS_VALUE_NAME),
+            ]
+        );
+    }
+
+    #[test]
     fn builds_targets_with_other_names_and_fewer_axes() {
         let fonts = build(json!({
             "rules": { "auto": [{ "if": { "FILL": [0.99, null] }, "variant": "fill" }] },
@@ -568,5 +656,20 @@ mod tests {
             ("Icons.glyphs", source(&endless)),
         ]);
         assert_eq!(error(compiler(&files)), "'a' is a component of itself");
+    }
+
+    #[test]
+    fn validates_and_uses_parallel_fonts() {
+        let files = files(json!({}));
+        let mut zero = compiler(&files);
+        zero.parallel_fonts = 0;
+        assert_eq!(
+            zero.compile().unwrap_err().to_string(),
+            "parallel_fonts must be at least 1"
+        );
+
+        let mut single = compiler(&files);
+        single.parallel_fonts = 1;
+        assert_eq!(single.compile().unwrap().len(), 1);
     }
 }

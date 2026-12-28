@@ -17,6 +17,12 @@ pub(crate) struct Manifest {
     pub source: PathBuf,
     /// Codepoints file, relative to the manifest. Icons it does not list keep the source's.
     pub codepoints: Option<PathBuf>,
+    /// Synthesize unhinted `gasp` and `prep` tables when the source has no `gasp` table.
+    #[serde(default = "default_true")]
+    pub unhinted: bool,
+    /// OpenType GSUB feature and `languagesystem` tags.
+    #[serde(default)]
+    pub features: FeaturesConfig,
     /// Every axis of the source.
     pub axes: IndexMap<Tag, AxisConfig>,
     /// Extra masters by name, drawn from another place in the design space.
@@ -33,6 +39,63 @@ pub(crate) struct Manifest {
     pub targets: IndexMap<String, Target>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// OpenType GSUB feature and `languagesystem` tags.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct FeaturesConfig {
+    /// Feature tag for generated icon ligatures (default: `rlig`).
+    pub ligatures: Tag,
+    /// Feature tag for axis-dependent substitution rules (default: `rclt`).
+    pub rules: Tag,
+    /// `(script, language)` pairs emitted as `languagesystem` statements.
+    pub languagesystems: Vec<(Tag, Tag)>,
+}
+
+impl Default for FeaturesConfig {
+    fn default() -> Self {
+        Self {
+            ligatures: Tag::new(b"rlig"),
+            rules: Tag::new(b"rclt"),
+            languagesystems: vec![
+                (Tag::new(b"DFLT"), Tag::new(b"dflt")),
+                (Tag::new(b"latn"), Tag::new(b"dflt")),
+            ],
+        }
+    }
+}
+
+impl FeaturesConfig {
+    fn validate(&self) -> std::result::Result<(), String> {
+        validate_fea_tag(self.ligatures, "features.ligatures")?;
+        validate_fea_tag(self.rules, "features.rules")?;
+        if self.languagesystems.is_empty() {
+            return Err("'features.languagesystems' must not be empty".to_owned());
+        }
+        for &(script, language) in &self.languagesystems {
+            validate_fea_tag(script, "features.languagesystems script")?;
+            validate_fea_tag(language, "features.languagesystems language")?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_fea_tag(tag: Tag, field: &str) -> std::result::Result<(), String> {
+    let text = tag.to_string();
+    let trimmed = text.trim_end_matches(' ');
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(format!("invalid OpenType tag '{tag}' in '{field}'"));
+    }
+    Ok(())
+}
+
 /// An axis, in user space.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,10 +103,13 @@ pub(crate) struct AxisConfig {
     pub min: f64,
     pub default: f64,
     pub max: f64,
+    /// Whether the axis is hidden in user interfaces (`fvar` `HIDDEN_AXIS`).
+    #[serde(default)]
+    pub hidden: bool,
     /// `[user, design]` pairs (`avar`). Omitted when the source uses user space values.
     #[serde(default)]
     pub map: Vec<(f64, f64)>,
-    /// `STAT` labels. The one at the axis default is elidable.
+    /// `STAT` labels. The one at the axis default is elidable unless `elidable` is set.
     #[serde(default)]
     pub stat: Vec<StatLabel>,
 }
@@ -86,6 +152,11 @@ pub(crate) struct StatLabel {
     pub value: f64,
     /// Value of the style-linked label, such as 700 for Regular.
     pub linked: Option<f64>,
+    /// Whether the label can be elided in style names. Defaults to `value == axis.default`.
+    pub elidable: Option<bool>,
+    /// Whether this label is an older sibling in `STAT`.
+    #[serde(default)]
+    pub older_sibling: bool,
 }
 
 /// Places the drawing found at `output` at `input`, both in design space.
@@ -184,6 +255,7 @@ impl Manifest {
     }
 
     fn validate(&self) -> std::result::Result<(), String> {
+        self.features.validate()?;
         for (&tag, axis) in &self.axes {
             axis.converter(tag).map_err(|e| e.to_string())?;
         }
@@ -313,11 +385,41 @@ mod tests {
                 json!({ "axes": { "FILL": { "min": 0, "default": 0, "max": 1, "stat": [{ "name": "Full", "value": 0, "linked": 100 }] } } }),
                 "axis 'FILL': 'Full' in 'stat' is not in range",
             ),
+            (
+                json!({ "features": { "ligatures": "ab;}" } }),
+                "invalid OpenType tag 'ab;}' in 'features.ligatures'",
+            ),
+            (json!({ "features": { "rules": "a b" } }), "Invalid byte"),
+            (
+                json!({ "features": { "rules": "toolong" } }),
+                "Invalid length",
+            ),
+            (
+                json!({ "features": { "languagesystems": [] } }),
+                "'features.languagesystems' must not be empty",
+            ),
+            (
+                json!({ "features": { "languagesystems": [["DFLT", "d;lt"]] } }),
+                "invalid OpenType tag 'd;lt' in 'features.languagesystems language'",
+            ),
         ] {
             let error = load(changes).unwrap_err().to_string();
             assert!(error.contains(message), "{error}");
         }
-        load(json!({})).unwrap();
+        let default = load(json!({})).unwrap();
+        assert!(default.unhinted);
+        assert_eq!(default.features.ligatures, Tag::new(b"rlig"));
+        assert_eq!(default.features.rules, Tag::new(b"rclt"));
+        assert_eq!(
+            default.features.languagesystems,
+            [
+                (Tag::new(b"DFLT"), Tag::new(b"dflt")),
+                (Tag::new(b"latn"), Tag::new(b"dflt")),
+            ]
+        );
+        assert!(!default.axes[&Tag::new(b"wght")].hidden);
+        assert_eq!(default.axes[&Tag::new(b"wght")].stat[0].elidable, None);
+        assert!(!default.axes[&Tag::new(b"wght")].stat[0].older_sibling);
     }
 
     #[test]
