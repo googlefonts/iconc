@@ -151,6 +151,15 @@ fn aliases<'a>(
         .collect()
 }
 
+/// Appends `codepoints` to `target`, skipping any already present while preserving order.
+fn extend_unique(target: &mut Vec<u32>, codepoints: impl IntoIterator<Item = u32>) {
+    for codepoint in codepoints {
+        if !target.contains(&codepoint) {
+            target.push(codepoint);
+        }
+    }
+}
+
 /// Picks and names the glyphs of a target, and assigns their codepoints.
 fn select_glyphs(
     font: &Font,
@@ -167,10 +176,11 @@ fn select_glyphs(
         .map(|(source, name)| {
             let own = drawn(&name).or_else(|| drawn(&font.glyph_order[source]));
             let own = own.cloned().unwrap_or_default();
-            let codepoints = match listed(&name) {
-                Some(listed) if !is_text(&own) => listed.collect(),
-                _ => own,
-            };
+            let mut codepoints = Vec::new();
+            match listed(&name) {
+                Some(listed) if !is_text(&own) => extend_unique(&mut codepoints, listed),
+                _ => extend_unique(&mut codepoints, own),
+            }
             (GlyphName::from(name), TargetGlyph { source, codepoints })
         })
         .collect();
@@ -178,7 +188,7 @@ fn select_glyphs(
         if find_glyph(&glyphs, alias).is_none()
             && let Some(listed) = listed(alias)
         {
-            glyphs[&glyph].codepoints.extend(listed);
+            extend_unique(&mut glyphs[&glyph].codepoints, listed);
         }
     }
     glyphs
@@ -561,6 +571,27 @@ mod tests {
             ("moon", &[]),
         ];
         assert_eq!(codepoints, expected);
+    }
+
+    #[test]
+    fn deduplicates_codepoints_on_the_same_glyph() {
+        let listed = CodepointMap::from([
+            ("home".to_owned(), vec!['\u{E001}', '\u{E001}']),
+            ("house".to_owned(), vec!['\u{E001}', '\u{E002}']),
+            ("dwelling".to_owned(), vec!['\u{E002}', '\u{E003}']),
+        ]);
+        let glyphs = plan(
+            &["home"],
+            json!({
+                "aliases": {
+                    "house": "home",
+                    "dwelling": "home",
+                },
+            }),
+            &listed,
+        )
+        .glyphs;
+        assert_eq!(glyphs["home"].codepoints, [0xE001, 0xE002, 0xE003]);
     }
 
     #[test]

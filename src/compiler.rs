@@ -675,4 +675,15 @@ mod tests {
         single.parallel_fonts = 1;
         assert_eq!(single.compile().unwrap().len(), 1);
     }
+
+    #[test]
+    fn rejects_duplicate_codepoints_across_different_glyphs() {
+        let glyphs = squares(&["home=\u{E001}", "star=\u{E001}"]);
+        let files = Memory::new([
+            ("icons.json", manifest_json(json!({})).to_string()),
+            ("Icons.glyphs", source(&glyphs)),
+        ]);
+        let error = compiler(&files).compile().unwrap_err().to_string();
+        assert!(error.contains("E001") || error.contains("cmap"), "{error}");
+    }
 }
